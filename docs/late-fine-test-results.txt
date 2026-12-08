@@ -1,0 +1,24 @@
+npm notice run libtrack@1.0.0 test
+npm notice run node --test
+✔ HTTP validation, role checks, registration, access scope and repeatable seed (16208.4132ms)
+✔ lookup caches resolved requests and handles missing, rate-limited and rejected responses (8.1626ms)
+✔ engineered circulation and reminder boundaries (10279.3597ms)
+✔ email retries preserve idempotency and returned loans are skipped (9885.388ms)
+✔ baseline handles one checkout, availability and a return (5.6868ms)
+﹣ native PostgreSQL serializes competing issues and preserves inventory (4.1872ms) # SKIP
+✔ fine policy and centavo amounts stay scoped and are frozen at return (16072.5907ms)
+✔ actual returns before and on the Manila due date finalize zero (3400.7494ms)
+✔ authenticated notification stream, reconnect, preferences, bulk read, archive and announcements (6555.3015ms)
+✔ catalog CRUD, duplicate ISBN ownership, role checks, history and archive restoration (4726.594ms)
+✔ profile, account disable, policy boundaries and scheduler recovery over HTTP (4080.321ms)
+✔ competing approvals can be resolved without over-issuing or losing inventory (2190.9353ms)
+✔ password and upstream boundaries contain bad input and failed responses (481.5532ms)
+✔ legacy request constraint upgrades in place and schema reapplication preserves rows (7123.0703ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 52514.8324

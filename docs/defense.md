@@ -1,5 +1,10 @@
 # ELEC3 defense runbook
 
+## Late fines
+- Demonstrate an illustrative three-day overdue loan at ₱5.00 per day, confirm the ₱15.00 return quote, then open the finalized borrowing history and CSV.
+- Explain Manila dates, integer centavos, the rate snapshot, and why a change in policy affects subsequent issues.
+- Show the overdue notice once, the return notice, and the async temporary CSV lifecycle.
+
 ## Timed presentation
 
 | Time | Demo |

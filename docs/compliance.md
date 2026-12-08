@@ -21,6 +21,12 @@ Revised LibTrack was evaluated against the instructor's 16 sections. Complete me
 | 15. Evaluation rubric | Partial | Source and verification evidence support an audit of the development work. Team and individual scores depend on the live evaluation and peer participation. |
 | 16. Tutorials and references | Not Applicable | Reference materials have no independent software deliverable. |
 
+## CS-12 late-fine requirements
+
+- The local build includes due-date and centavo-based fine calculation, per-loan policy snapshots, frozen return amounts, borrower-scoped history, librarian quotes, and overdue/return notification integration.
+- The CSV export uses asynchronous Node file I/O and path handling in the authenticated staff workflow.
+- Hosted PostgreSQL migration, Render smoke test, and real email delivery remain deployment checks.
+
 ## Remaining checks
 
 - Use authorized GitHub, Render and Supabase accounts. Apply the migration and run the seed on a dedicated demo database before deployment. Verify HTTPS, sample counts, the full borrower and librarian workflow, and externally scheduled catch-up.

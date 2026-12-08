@@ -48,6 +48,90 @@ async function fixture(t, fetcher) {
   return {db,send,signIn,base:'http://127.0.0.1:'+server.address().port};
 }
 
+test('fine policy and centavo amounts stay scoped and are frozen at return',async t=>{
+  const {db,send,signIn}=await fixture(t);
+  const staff=await signIn(librarian);
+  const student=await signIn(borrower);
+  const other=await signIn('student02@libtrack.invalid');
+  const options=(cookie,body)=>({cookie,body});
+  const policy={loan_days:7,max_loans:3,fine_enabled:true,daily_fine_centavos:500};
+  for(const rate of [-1,500.5,'500',1000001]){
+    await send('PUT','/policy',400,options(staff,{...policy,daily_fine_centavos:rate}));
+  }
+  await send('PUT','/policy',403,options(student,policy));
+  const reader=(await db.query("SELECT id FROM users WHERE email=$1",[borrower])).rows[0].id;
+  const actor=(await db.query("SELECT id FROM users WHERE email=$1",[librarian])).rows[0].id;
+  const books=(await db.query('SELECT id FROM books ORDER BY id LIMIT 4')).rows;
+  async function issue(book){
+    const request=await requestBook(db,reader,book);
+    await reviewRequest(db,actor,request.id,'approved');
+    return issueBook(db,actor,request.id);
+  }
+  const loan=await issue(books[1].id);
+  assert.equal(loan.daily_fine_centavos,500);
+  await send('PUT','/policy',200,options(staff,{...policy,daily_fine_centavos:900,fine_enabled:false}));
+  const noFine=await issue(books[2].id);
+  assert.equal(noFine.daily_fine_centavos,0);
+  const noticesBefore=(await db.query("SELECT count(*)::int AS count FROM activity_notifications WHERE kind='policy'")).rows[0].count;
+  await send('PUT','/policy',200,options(staff,{...policy,daily_fine_centavos:900,fine_enabled:false}));
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM activity_notifications WHERE kind='policy'")).rows[0].count,noticesBefore);
+  await send('PUT','/policy',200,options(staff,{...policy,daily_fine_centavos:0}));
+  const getLoan=async loanId=>(await send('GET','/borrowing-transactions',200,options(student))).data.find(record=>record.id===loanId);
+  for(const [late,wanted] of [[-1,'0'],[0,'0'],[1,'500'],[3,'1500'],[7,'3500'],[30,'15000']]){
+    await db.query(`UPDATE borrowing_transactions SET issued_on=${today}-40,due_on=${today}-$2::int WHERE id=$1`,[loan.id,late]);
+    assert.equal((await getLoan(loan.id)).fine_centavos,wanted);
+  }
+  await db.query(`UPDATE borrowing_transactions SET issued_on=${today}-40,due_on=${today}-3 WHERE id IN ($1,$2)`,[loan.id,noFine.id]);
+  assert.equal((await getLoan(noFine.id)).fine_centavos,'0');
+  assert.equal((await getLoan(loan.id)).daily_fine_centavos,500);
+  const days=(await db.query(`SELECT
+    ('2026-12-08 15:59:59+00'::timestamptz AT TIME ZONE 'Asia/Manila')::date::text AS before,
+    ('2026-12-08 16:00:00+00'::timestamptz AT TIME ZONE 'Asia/Manila')::date::text AS after`)).rows[0];
+  assert.deepEqual(days,{before:'2026-12-08',after:'2026-12-09'});
+  assert.equal((await send('GET','/borrowing-transactions',200,options(other))).data.some(r=>r.id===loan.id),false);
+  await send('GET','/users/'+reader+'/loans',403,options(other));
+  assert((await send('GET','/users/'+reader+'/loans',200,options(staff))).data.some(r=>r.id===loan.id));
+  await send('GET','/returns/'+loan.id+'/preview',403,options(student));
+  const quote=(await send('GET','/returns/'+loan.id+'/preview',200,options(staff))).data;
+  assert.equal(quote.fine_centavos,'1500');
+  assert.equal((await send('GET','/dashboard',200,options(student))).data.active_fine_centavos,'1500');
+  await send('POST','/notifications/runs',200,options(staff,{}));
+  await send('POST','/notifications/runs',200,options(staff,{}));
+  const overdue=(await send('GET','/notifications/inbox?category=overdue',200,options(student))).data
+    .filter(notice=>notice.entity_id===loan.id);
+  assert.equal(overdue.length,1);
+  assert.match(overdue[0].message,/₱15\.00/);
+  await send('POST','/returns',409,options(staff,{transaction_id:loan.id,expected_fine_centavos:'999'}));
+  const result=(await send('POST','/returns',201,options(staff,{transaction_id:loan.id,expected_fine_centavos:'1500'}))).data;
+  assert.equal(result.final_overdue_days,3);
+  assert.equal(result.final_fine_centavos,'1500');
+  await send('POST','/returns',409,options(staff,{transaction_id:loan.id}));
+  await db.query(`UPDATE borrowing_transactions SET due_on=${today}-10 WHERE id=$1`,[loan.id]);
+  assert.equal((await getLoan(loan.id)).fine_centavos,'1500');
+  assert.equal((await send('GET','/dashboard',200,options(student))).data.active_fine_centavos,'0');
+  const zeroRateLoan=await issue(books[3].id);
+  await db.query(`UPDATE borrowing_transactions SET issued_on=${today}-40,due_on=${today}-3 WHERE id=$1`,[zeroRateLoan.id]);
+  const zeroRateDetails=await getLoan(zeroRateLoan.id);
+  assert.equal(zeroRateDetails.daily_fine_centavos,0);
+  assert.equal(zeroRateDetails.overdue_days,3);
+  assert.equal(zeroRateDetails.fine_centavos,'0');
+  const csv=(await send('GET','/reports/circulation?format=csv',200,options(staff))).data.toString();
+  assert.match(csv,/daily_fine_php,late_fine_php,final_fine_php/);
+  assert.match(csv,/"5\.00","15\.00","15\.00"/);
+});
+
+test('actual returns before and on the Manila due date finalize zero',async t=>{
+  const {db,send,signIn}=await fixture(t);
+  const staff=await signIn(librarian);
+  const records=(await db.query('SELECT id FROM borrowing_transactions WHERE returned_on IS NULL ORDER BY id LIMIT 2')).rows;
+  for(const [index,loan] of records.entries()){
+    await db.query(`UPDATE borrowing_transactions SET due_on=${today}+$2::int, daily_fine_centavos=500 WHERE id=$1`,[loan.id,index]);
+    const {data}=await send('POST','/returns',201,{cookie:staff,body:{transaction_id:loan.id}});
+    assert.equal(data.final_fine_centavos,'0');
+    assert.equal(data.final_overdue_days,0);
+  }
+});
+
 test('authenticated notification stream, reconnect, preferences, bulk read, archive and announcements',async t=>{
   const {base,send,signIn}=await fixture(t);
   const student=await signIn(borrower);
@@ -183,6 +267,69 @@ test('catalog CRUD, duplicate ISBN ownership, role checks, history and archive r
   await studentRequest('GET','/reports/circulation',403);
 });
 
+test('both roles can change their own sign-in email with their current password',async t=>{
+  const {db,send,signIn}=await fixture(t);
+  const student=await signIn(borrower);
+  const otherSession=await signIn(borrower);
+  const staff=await signIn(librarian);
+  const update=(cookie,body,status)=>send('PUT','/users/me',status,{cookie,body});
+  const newEmail='student.updated@libtrack.invalid';
+  const newStaffEmail='librarian.updated@libtrack.invalid';
+  const {data:previous}=await send('GET','/users/me',200,{cookie:student});
+  await update(undefined,{email:newEmail,current_password:password},401);
+  await update(student,{email:'not-an-address',current_password:password},400);
+  await update(student,{email:newEmail},400);
+  await update(student,{email:newEmail,current_password:'wrong current password'},403);
+  await update(student,{email:librarian,current_password:password},409);
+  await update(student,{email:newEmail,current_password:password,role:'librarian'},400);
+  const {data:unchanged}=await send('GET','/users/me',200,{cookie:student});
+  assert.deepEqual(unchanged,previous);
+  const loanIds=async cookie=>(await send('GET','/borrowing-transactions',200,{cookie})).data.map(loan=>loan.id);
+  const existingLoans=await loanIds(student);
+  const {data:updated}=await update(student,{email:' STUDENT.UPDATED@libtrack.invalid ',current_password:password},200);
+  assert.deepEqual(updated,{...previous,email:newEmail});
+  await send('GET','/users/me',401,{cookie:otherSession});
+  await send('POST','/auth/login',401,{body:{email:borrower,password}});
+  const studentNew=await signIn(newEmail);
+  assert.deepEqual(await loanIds(studentNew),existingLoans);
+  await update(staff,{email:newStaffEmail,current_password:password},200);
+  const staffNew=await signIn(newStaffEmail);
+  assert.equal((await send('GET','/users/me',200,{cookie:staffNew})).data.role,'librarian');
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM audit_logs WHERE action='changed_email'")).rows[0].count,2);
+});
+
+test('both roles can change their own password and invalidate other sessions',async t=>{
+  const {db,send,signIn}=await fixture(t);
+  const path='/users/me/password';
+  const replacement='An isolated replacement password';
+  const body={current_password:password,new_password:replacement};
+  await send('GET',path,401);
+  await send('PUT',path,401,{body});
+  for(const [email,role] of [[borrower,'borrower'],[librarian,'librarian']]){
+    const cookie=await signIn(email);
+    const other=await signIn(email);
+    const update=(body,status)=>send('PUT',path,status,{cookie,body});
+    await send('GET',path,204,{cookie});
+    await update({...body,current_password:'incorrect password'},403);
+    await update({...body,new_password:'too short'},400);
+    await update({...body,new_password:'x'.repeat(129)},400);
+    await update({...body,new_password:password},400);
+    await update({...body,user_id:1},400);
+    await update(body,204);
+    await send('GET','/users/me',200,{cookie});
+    await send('GET','/users/me',401,{cookie:other});
+    await send('POST','/auth/login',401,{body:{email,password}});
+    const {data}=await send('POST','/auth/login',200,{body:{email,password:replacement}});
+    assert.equal(data.role,role);
+    assert.equal(data.password_hash,undefined);
+    const {rows:[stored]}=await db.query('SELECT password_hash FROM users WHERE email=$1',[email]);
+    assert.notEqual(stored.password_hash,replacement);
+    assert(await checkPassword(replacement,stored.password_hash));
+  }
+  assert.equal((await db.query("SELECT count(*)::int AS count FROM audit_logs WHERE action='changed_password'")).rows[0].count,2);
+  await signIn('student02@libtrack.invalid');
+});
+
 test('profile, account disable, policy boundaries and scheduler recovery over HTTP',async t=>{
   const {db,send,signIn}=await fixture(t);
   const staff=await signIn(librarian);
@@ -207,11 +354,11 @@ test('profile, account disable, policy boundaries and scheduler recovery over HT
   await db.query("UPDATE sessions SET expires_at=now()-interval '1 second' WHERE user_id=$1",[profile.id]);
   await send('GET','/users/me',401,{cookie:freshCookie});
   await send('POST','/auth/login',401,{body:{email:librarian,password:'incorrect fixture password'}});
-  assert.deepEqual((await admin('GET','/policy',200)).data,{loan_days:7,max_loans:3});
+  assert.deepEqual((await admin('GET','/policy',200)).data,{loan_days:7,max_loans:3,fine_enabled:true,daily_fine_centavos:500});
   await admin('PUT','/policy',400,{loan_days:0,max_loans:1});
   await admin('PUT','/policy',400,{loan_days:90,max_loans:21});
   await admin('PUT','/policy',200,{loan_days:1,max_loans:1});
-  assert.deepEqual((await admin('PUT','/policy',200,{loan_days:90,max_loans:20})).data,{loan_days:90,max_loans:20});
+  assert.deepEqual((await admin('PUT','/policy',200,{loan_days:90,max_loans:20})).data,{loan_days:90,max_loans:20,fine_enabled:true,daily_fine_centavos:500});
   await send('POST','/reminder-runs',401);
   await send('POST','/reminder-runs',401,{token:'invalid-token'});
   await send('POST','/reminder-runs',401,{token:secret.replace(/.$/,'x')});
@@ -282,6 +429,9 @@ test('legacy request constraint upgrades in place and schema reapplication prese
   await db.query("INSERT INTO books(category_id,title,author,total,available) VALUES (1,'Legacy title','Author',1,1)");
   await db.query("INSERT INTO borrowing_requests(borrower_id,book_id,status) VALUES (1,1,'approved')");
   await assert.rejects(db.query("UPDATE borrowing_requests SET status='cancelled'"),{code:'23514'});
+  await db.query('ALTER TABLE policies DROP COLUMN fine_enabled, DROP COLUMN daily_fine_centavos');
+  await db.query('ALTER TABLE borrowing_transactions DROP COLUMN daily_fine_centavos, DROP COLUMN final_overdue_days, DROP COLUMN final_fine_centavos');
+  await db.query("INSERT INTO borrowing_transactions(request_id,issued_on,due_on,returned_on) VALUES (1,'2026-10-01','2026-10-08','2026-10-11')");
   const migration=async()=>{
     const connection=await db.connect();
     try {await connection.exec(schema);} finally {connection.release();}
@@ -290,4 +440,8 @@ test('legacy request constraint upgrades in place and schema reapplication prese
   await migration();
   assert.equal((await reviewRequest(db,1,1,'cancelled')).status,'cancelled');
   assert.equal((await db.query('SELECT count(*)::int AS count FROM borrowing_requests')).rows[0].count,1);
+  assert.deepEqual((await db.query('SELECT fine_enabled,daily_fine_centavos FROM policies')).rows[0],
+    {fine_enabled:true,daily_fine_centavos:500});
+  const historical=(await db.query('SELECT returned_on::text,daily_fine_centavos,final_overdue_days,final_fine_centavos::text FROM borrowing_transactions')).rows[0];
+  assert.deepEqual(historical,{returned_on:'2026-10-11',daily_fine_centavos:0,final_overdue_days:3,final_fine_centavos:'0'});
 });

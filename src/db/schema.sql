@@ -20,7 +20,9 @@ CREATE TABLE IF NOT EXISTS policies (
  id integer PRIMARY KEY CHECK(id=1), loan_days integer NOT NULL CHECK(loan_days BETWEEN 1 AND 90),
  max_loans integer NOT NULL CHECK(max_loans BETWEEN 1 AND 20)
 );
-INSERT INTO policies VALUES(1,7,3) ON CONFLICT DO NOTHING;
+INSERT INTO policies(id,loan_days,max_loans) VALUES(1,7,3) ON CONFLICT DO NOTHING;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS fine_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS daily_fine_centavos integer NOT NULL DEFAULT 500 CHECK(daily_fine_centavos BETWEEN 0 AND 1000000);
 CREATE TABLE IF NOT EXISTS borrowing_requests (
  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, borrower_id integer NOT NULL REFERENCES users(id),
  book_id integer NOT NULL REFERENCES books(id), status text NOT NULL DEFAULT 'pending'
@@ -43,6 +45,13 @@ CREATE TABLE IF NOT EXISTS borrowing_transactions (
  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, request_id integer NOT NULL UNIQUE REFERENCES borrowing_requests(id),
  issued_on date NOT NULL, due_on date NOT NULL CHECK(due_on>=issued_on), returned_on date CHECK(returned_on>=issued_on)
 );
+ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS daily_fine_centavos integer NOT NULL DEFAULT 0 CHECK(daily_fine_centavos BETWEEN 0 AND 1000000);
+ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS final_overdue_days integer CHECK(final_overdue_days >= 0);
+ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS final_fine_centavos bigint CHECK(final_fine_centavos >= 0);
+UPDATE borrowing_transactions
+ SET final_overdue_days=greatest(returned_on-due_on,0),
+     final_fine_centavos=greatest(returned_on-due_on,0)::bigint*daily_fine_centavos
+ WHERE returned_on IS NOT NULL AND final_fine_centavos IS NULL;
 CREATE INDEX IF NOT EXISTS active_due ON borrowing_transactions(due_on) WHERE returned_on IS NULL;
 CREATE TABLE IF NOT EXISTS notifications (
  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, transaction_id integer NOT NULL REFERENCES borrowing_transactions(id),

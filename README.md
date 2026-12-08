@@ -10,6 +10,12 @@ Manual circulation makes copy availability, due dates and overdue follow-up diff
 
 ## 3. Features with screenshots
 
+Late fines use **Manila calendar days overdue × the rate saved when the loan was issued**. The initial policy is enabled at **₱5.00 per day**. Librarians can switch it off for new loans or set a daily rate from ₱0.00 to ₱10,000.00. Existing loans without a saved rate are grandfathered at zero. Returns store the final overdue days and exact amount in centavos. A loan returned by its due date has a zero fine.
+
+- **Librarian:** Dashboard totals, fine-bearing overdue count, loan balances, borrower details, CSV, and a current fine quote before confirming a return.
+- **Student:** Own current and final fines, the applicable rate on each loan, and the current policy for new loans. The existing inbox reports the fine as of the overdue reminder, then records the final amount at return.
+- **Reports:** The staff-only export writes a CSV with daily, current, and final fine amounts to a private temporary directory using asynchronous Node file I/O and removes it after the download.
+
 - Borrower-only public registration and role-specific dashboards with shortcuts and the earliest upcoming or overdue loans.
 - Live catalog search, category and availability filters, Open Library metadata lookup, manual entry and inventory editing. Librarians can archive and restore the same catalog record.
 - Request and loan status filters, result counts, and reader-friendly Manila dates.
@@ -59,7 +65,7 @@ flowchart LR
 | Loops and methods | `src/services/notifications.js` — delivery loop; `public/js/app.js` — table renderers |
 | Functions, arrow functions and callbacks | `public/js/app.js` — form handlers, map callbacks |
 | Node callback API and built-in fs/path | `src/app.js` — architecture route uses `readFile(path, callback)` and `join` |
-| Sync vs async and blocking vs non-blocking | `src/routes/api.js` — `csvCell` formats in memory; reports await database queries instead of using blocking file I/O |
+| Sync vs async and blocking vs non-blocking | `src/routes/api.js` — formats the CSV, awaits `mkdtemp`, `writeFile` and `rm` from `node:fs/promises`, and uses `node:path` to assemble the temporary file name |
 | Promise chain and async/await | `src/services/notifications.js` — `reminderRunner` chains then/catch/finally; `deliver` awaits SQL and fetch |
 | Streaming HTTP and browser events | `src/routes/api.js` writes authenticated SSE frames. `public/js/app.js` handles EventSource events and polling fallback. |
 | Throw and try/catch/finally | `src/db/index.js` — rollback, propagate and release; `src/utils/errors.js` — 404 |
@@ -78,8 +84,9 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | POST | /auth/register | Register borrower | `{"name":"Student","email":"student@example.invalid","password":"example long password"}` | 201 `{"id":41,"role":"borrower"}` | Public |
 | POST | /auth/login | Start session | `{"email":"student@example.invalid","password":"example long password"}` | 200 `{"id":41,"role":"borrower"}` | Public |
 | POST | /auth/logout | End session | `{}` | 204 | Signed in |
+| PUT | /users/me/password | Change the signed-in account password | `{"current_password":"<current password>","new_password":"<new password>"}` | 204. The new password must have 12 to 128 characters. | Signed in |
 | GET | /users/me | Current profile | — | 200 `{"id":41,"name":"Student"}` | Signed in |
-| PUT | /users/me | Change display name | `{"name":"Jamie Student"}` | 200 `{"id":41,"name":"Jamie Student"}` | Signed in |
+| PUT | /users/me | Change display name or sign-in email | `{"name":"Jamie Student"}` or `{"email":"jamie@example.com","current_password":"<current password>"}` | 200 updated profile. Email conflicts return 409. | Signed in. Email changes require the current password. |
 | GET | /users | Borrower accounts | — | 200 `[{"id":41,"enabled":true}]` | Librarian |
 | PATCH | /users/:id | Update borrower access | `{"enabled":false}` | 200 `{"id":41,"enabled":false}` | Librarian |
 | GET | /categories | Categories | — | 200 `[{"id":1,"name":"Literature"}]` | Signed in |
@@ -101,7 +108,9 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | POST | /borrowing-requests/:id/cancel | Cancel own pending or approved request | `{}` | 200 cancelled request | Borrower |
 | GET | /borrowing-transactions | List loans and history | — | 200 `[{"id":1,"status":"returned"}]` | Signed in, scoped |
 | POST | /borrowing-transactions | Issue approved book | `{"request_id":25}` | 201 `{"id":21,"due_on":"2026-12-13"}` | Librarian |
-| POST | /returns | Record return | `{"transaction_id":21}` | 201 `{"id":21,"returned_on":"2026-12-07"}` | Librarian |
+| GET | /returns/{id}/preview | Get a fresh fine quote for an open loan | — | 200 loan with `fine_centavos` | Librarian |
+| GET | /users/{id}/loans | Borrower loan and fine details | — | 200 scoped loan rows | Librarian |
+| POST | /returns | Record return | `{"transaction_id":21,"expected_fine_centavos":"1500"}` | 201 `{"id":21,"returned_on":"2026-12-07"}` | Librarian |
 | GET | /notifications | List notices | — | 200 `[{"id":1,"kind":"overdue"}]` | Signed in, scoped |
 | GET | /notifications/activity | List role announcements and personal activity | — | 200 `[{"id":1,"kind":"new_book","read_at":null}]` | Signed in, scoped |
 | GET | /notifications/unread | Count unread activity and personal reminders | — | 200 `{"count":2}` | Signed in, scoped |
@@ -154,6 +163,12 @@ npm run dev
 npm test
 ```
 
+In **Profile**, both roles can update their display name and sign-in email. Email changes require the current password, take effect at the next sign-in, and end other sessions. Use an inbox you control if you want to receive library reminders there. Email ownership is not verified by this form.
+
+Both roles can also change their password under **Profile → Password**. Enter the current password, then enter the new password twice. The current session stays signed in and other sessions end.
+
+The demo password applies when a database is first seeded. Setting a new `DEMO_PASSWORD` does not change existing accounts. Check that the browser is on the port for the database you intend to use.
+
 On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From PowerShell, run `node scripts/preview.mjs` or `npm.cmd start`. Development startup uses the preview automatically when DATABASE_URL is blank. With dependencies installed, the launcher can start without contacting npm. The preview uses embedded PostgreSQL in the ignored `.preview-db/` folder, seeds once, and disables email delivery. Log in with the same demo account names and the DEMO_PASSWORD from your local `.env`.
 
 ## 10. Environment variables
@@ -171,6 +186,8 @@ On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From Pow
 | DEMO_PASSWORD | Private 12–128 character seed password. Share with authorized demonstration users only. |
 
 ## 11. Database setup, ERD, sample data and test accounts
+
+`policies` stores `fine_enabled` and `daily_fine_centavos`. Each `borrowing_transactions` record stores its own rate plus nullable `final_overdue_days` and `final_fine_centavos`. The additive migration preserves prior users, catalog, circulation and notifications. Existing returned loans retain their historic dates and are finalized at the grandfathered zero rate.
 
 Apply `npm run migrate` before startup. Seed data is inserted in one transaction with a marker that makes reruns safe. Use a demo database with fictional identities. A successful seed creates the following records in a fresh database.
 
@@ -218,10 +235,19 @@ erDiagram
     int book_id FK
     text status
   }
+  BORROWING_TRANSACTIONS {
+    int id PK
+    int request_id FK
+    int daily_fine_centavos
+    int final_overdue_days
+    bigint final_fine_centavos
+  }
   POLICIES {
     int id PK
     int loan_days
     int max_loans
+    boolean fine_enabled
+    int daily_fine_centavos
   }
 ```
 
@@ -232,6 +258,8 @@ The migration enables row-level security on the application tables. The Express 
 ## 12. Automated testing and actual test results
 
 The notification release passed all 12 Node tests with a temporary native PostgreSQL instance, including concurrent issuance. The default run passed 11 tests and skipped the optional native case. See the [native runner output](docs/realtime-native-test-results.txt), [default runner output](docs/realtime-test-results.txt) and [notification release notes](docs/realtime-notifications.md).
+For the late-fine release, `npm test` recorded **13 passed, 0 failed, 1 skipped**. The skipped test requires a disposable native PostgreSQL URL. See the [suite output](docs/late-fine-test-results.txt) and [browser evidence](docs/late-fine-browser-results.md).
+
 Run `npm test` for HTTP and role checks, catalog archive and restore, account disabling, policy limits, reminder recovery, concurrent requests, and upstream boundaries. The optional native PostgreSQL concurrency test uses `LIBTRACK_TEST_DATABASE_URL` and creates and drops a uniquely named schema in a disposable QA database. It is skipped if that variable is blank. The email tests use mocked provider responses.
 
 The full local run passed **11 tests**, including the concurrent issuance check against a temporary PostgreSQL 18 instance. The native server also passed migration, seed, migration reapplication, seed rerun, and the app's health check.

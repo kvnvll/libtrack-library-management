@@ -108,6 +108,21 @@ function field(label,name,value='',options={}) {
   const input=element('input','',{name,value,required:true,...options});
   return element('label',[label,input]);
 }
+function passwordField(label,name,id,options={}) {
+  const input=element('input','',{id,name,type:'password',required:true,maxLength:128,...options});
+  const reveal=element('button',element('i','',{className:'eye-icon',ariaHidden:'true'}),{
+    type:'button',className:'secondary reveal',ariaLabel:'Show '+label.toLowerCase(),ariaPressed:'false',title:'Show '+label.toLowerCase()
+  });
+  reveal.setAttribute('aria-controls',id);
+  reveal.addEventListener('click',()=>{
+    const visible=input.type==='password';
+    input.type=visible?'text':'password';
+    reveal.ariaPressed=String(visible);
+    reveal.title=(visible?'Hide ':'Show ')+label.toLowerCase();
+  });
+  return element('div',[element('label',label,{htmlFor:id}),element('span',[input,reveal],{className:'password-control'})],
+    {className:'password-field'});
+}
 function form(fields,label,action) {
   const submit=element('button',label,{type:'submit'});
   const node=element('form',[fields,element('div',submit,{className:'form-actions'})],{className:'grid'});
@@ -195,18 +210,8 @@ function authScreen(register=false) {
   legacyInbox=false;
   toastStack.replaceChildren();
   document.querySelector('#role').textContent='Library workspace';
-  const password=field('Password','password','',{type:'password',autocomplete:register?'new-password':'current-password',minLength:12,maxLength:128});
+  const password=passwordField('Password','password','auth-password',{autocomplete:register?'new-password':'current-password',minLength:12});
   const passwordInput=password.querySelector('input');
-  const reveal=button('Show',()=>{
-    const visible=passwordInput.type==='password';
-    passwordInput.type=visible?'text':'password';
-    reveal.textContent=visible?'Hide':'Show';
-    reveal.setAttribute('aria-pressed',String(visible));
-  },'secondary reveal');
-  reveal.setAttribute('aria-label','Show password');
-  reveal.setAttribute('aria-pressed','false');
-  passwordInput.id='auth-password';
-  reveal.setAttribute('aria-controls',passwordInput.id);
   const strength=element('small','Use at least 12 characters.',{id:'password-strength'});
   if(register){
     passwordInput.setAttribute('aria-describedby',strength.id);
@@ -221,7 +226,7 @@ function authScreen(register=false) {
   const fields=[
     register?field('Full name','name','',{maxLength:100,autocomplete:'name'}):null,
     field('Email','email','',{type:'email',autocomplete:'email',maxLength:254}),
-    element('div',[password,reveal,register?strength:null],{className:'password-control'}),
+    element('div',[password,register?strength:null]),
     error
   ];
   const auth=form(fields,register?'Create borrower account':'Sign in',async data=>{
@@ -489,6 +494,10 @@ async function dashboard() {
       element('span',[element('i',icon,{ariaHidden:'true'}),label],{className:'metric-label'}),counter(value),
       element('small','View records →')
     ],{href:'#'+path,className:'metric'})),{className:'metrics'}),
+    box([element('div',[element('h2',staff?'Accumulated late fines':'Your current late fines'),
+      element('strong',formatFine(staff?stats.total_fine_centavos:stats.active_fine_centavos))]),
+      element('p',stats.overdue_with_fines+' overdue loans with fines · '+formatFine(stats.active_fine_centavos)+' on open loans'),
+      element('a','View loan fines',{href:'#loans'})]),
     staff?element('div',[weeklyActivity(loans),rankedBooks(loans)],{className:'dashboard-grid'}):null,
     box([element('div',[element('div',[element('h2',staff?'Overdue and upcoming':'Your borrowed books'),element('p','Earliest due dates first.',{className:'muted'})]),
       element('a',staff?'View all loans →':'Borrowing history →',{href:'#loans'})],{className:'panel-heading'}),
@@ -772,17 +781,37 @@ async function requests() {
     recordBrowser(records,[['','All requests'],['pending','Pending review'],['approved','Ready to issue'],['issued','Issued'],['rejected','Rejected'],['cancelled','Cancelled']],
       shown=>table(columns,shown),'No borrowing requests match this status.')];
 }
+const formatFine = centavos => {
+  const amount=BigInt(centavos??0);
+  return '₱'+(amount/100n).toLocaleString('en-PH')+'.'+String(amount%100n).padStart(2,'0');
+};
+const finePolicyText = policy => policy.fine_enabled
+  ? formatFine(policy.daily_fine_centavos)+' per overdue day for newly issued loans.'
+  : 'Late fines are disabled for newly issued loans.';
+
 function loanTable(records,staffActions=false) {
   const cols=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Issued',r=>formatDate(r.issued_on)],['Due',r=>formatDate(r.due_on)],
-    ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days]];
+    ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days],
+    ['Daily fine',r=>formatFine(r.daily_fine_centavos)],
+    ['Late fine',r=>element('span',[formatFine(r.fine_centavos),element('small',r.returned_on?' Final':' Current',{className:'muted'})])]];
   if(staffActions)cols.push(['Actions',r=>r.returned_on?'—':button('Record return',async()=>{
-    if(await confirmAction('Record return?','Confirm the return of '+r.title+'.','Record return'))await change('/returns','POST',{transaction_id:r.id},'Return recorded.')();
-  })]);
+    const quote=await api('/returns/'+r.id+'/preview');
+    const message='Confirm the return of '+r.title+'. '+quote.overdue_days+' overdue days × '+formatFine(quote.daily_fine_centavos)+' per day. Final late fine: '+formatFine(quote.fine_centavos)+'.';
+    if(await confirmAction('Record return?',message,'Record return')){
+      const result=await api('/returns','POST',{transaction_id:r.id,expected_fine_centavos:quote.fine_centavos});
+      await render();
+      notice('Return recorded. Final fine: '+formatFine(result.final_fine_centavos)+'.');
+    }
+  },'secondary return-loan')]);
   return table(cols,records);
 }
 async function loans() {
   const records=await api('/borrowing-transactions');
+  const [policy,stats]=await Promise.all([api('/policy'),api('/dashboard')]);
   return [intro('Loans and returns','Due dates and overdue days use Asia/Manila calendar dates.'),
+    box([element('h2','Current late fines · '+formatFine(stats.active_fine_centavos)),
+      element('p',finePolicyText(policy)+' Each loan keeps the daily rate set when it was issued.'),
+      element('p','Late fine = overdue days × daily fine. Returned loans show the final amount.',{className:'muted'})]),
     recordBrowser(records,[['','All loans'],['borrowed','On loan'],['overdue','Overdue'],['returned','Returned']],
       shown=>loanTable(shown,isStaff()),'No loans match this status.')];
 }
@@ -939,6 +968,10 @@ async function categories() {
 async function borrowers() {
   return [intro('Borrowers','Manage borrower account access.'),box(table([
     ['Name',r=>r.name],['Email',r=>r.email],['Status',r=>pill(r.enabled?'enabled':'disabled')],
+    ['Loans',r=>button('View loans and fines',async()=>{
+      const records=await api('/users/'+r.id+'/loans');
+      openDialog(r.name+' · Loans and fines',loanTable(records));
+    })],
     ['Action',r=>button(r.enabled?'Disable':'Enable',async()=>{
       if(!r.enabled||await confirmAction('Disable borrower?','Disable sign-in for '+r.name+'?','Disable'))await change('/users/'+r.id,'PATCH',{enabled:!r.enabled},'Account updated.')();
     })]],await api('/users')))];
@@ -949,19 +982,75 @@ async function reports() {
 }
 async function policy() {
   const record=await api('/policy');
-  return [intro('Loan policy','Changes apply when a librarian issues a book.'),box(form([
-    field('Loan length in days','loan_days',record.loan_days,{type:'number',min:1,max:90}),
-    field('Maximum active loans','max_loans',record.max_loans,{type:'number',min:1,max:20})
-  ],'Save policy',data=>change('/policy','PUT',{loan_days:Number(data.loan_days),max_loans:Number(data.max_loans)},'Policy saved.')()))];
+  const fineEnabled=filterSelect('Late fines',[['yes','Enabled'],['no','Disabled']]);
+  fineEnabled.input.name='fine_enabled';
+  fineEnabled.input.value=record.fine_enabled?'yes':'no';
+  return [intro('Loan policy','Changes apply when a librarian issues a book.'),
+    box([element('p',finePolicyText(record)),
+      form([field('Loan length in days','loan_days',record.loan_days,{type:'number',min:1,max:90}),
+        field('Maximum active loans','max_loans',record.max_loans,{type:'number',min:1,max:20}),
+        fineEnabled.label,
+        field('Daily late fine (PHP)','fine_pesos',String(record.daily_fine_centavos/100),
+          {inputMode:'decimal',pattern:'[0-9]+(\\.[0-9]{1,2})?',maxLength:8})
+      ],'Save policy',async data=>{
+        const [whole,fraction='']=data.fine_pesos.split('.');
+        const rate=Number(whole)*100+Number(fraction.padEnd(2,'0'));
+        if(!Number.isSafeInteger(rate)||rate<0||rate>1000000)throw new Error('Enter a daily fine from ₱0.00 to ₱10,000.00.');
+        const enabled=data.fine_enabled==='yes';
+        if((enabled!==record.fine_enabled||rate!==record.daily_fine_centavos)&&
+          !await confirmAction('Update fine policy?',finePolicyText({fine_enabled:enabled,daily_fine_centavos:rate})+' Existing loan rates stay the same.','Save policy'))return;
+        await change('/policy','PUT',{loan_days:Number(data.loan_days),max_loans:Number(data.max_loans),
+          fine_enabled:enabled,daily_fine_centavos:rate},'Policy saved.')();
+      })])];
 }
 async function profile() {
-  return [intro('Profile','Manage the name displayed in the library workspace.'),box([
-    element('p',user.email),form([field('Full name','name',user.name,{maxLength:100})],'Save profile',async data=>{
-      user=await api('/users/me','PUT',data);
-      await render();
-      notice('Profile saved.');
-    })
-  ])];
+  const nameForm=form([field('Full name','name',user.name,{maxLength:100,autocomplete:'name'})],'Save name',async data=>{
+    user=await api('/users/me','PUT',data);
+    await render();
+    notice('Name saved.');
+  });
+  const emailError=element('p','',{className:'form-error',hidden:true,role:'alert'});
+  const emailForm=form([
+    field('Email','email',user.email,{type:'email',autocomplete:'email',maxLength:254}),
+    passwordField('Current password','current_password','email-current-password',{autocomplete:'current-password'}),
+    emailError
+  ],'Save email',async data=>{
+    user=await api('/users/me','PUT',data);
+    await render();
+    notice('Email saved. Use this address the next time you sign in.');
+  });
+  const updateRequired='This LibTrack server needs to be restarted with the latest version before you can change your password.';
+  let passwordOptions;
+  try{
+    await api('/users/me/password');
+    const passwordError=element('p','',{className:'form-error',hidden:true,role:'alert'});
+    const passwordForm=form([
+      passwordField('Current password','current_password','profile-current-password',{autocomplete:'current-password'}),
+      passwordField('New password','new_password','profile-new-password',{autocomplete:'new-password',minLength:12}),
+      passwordField('Confirm new password','confirmation','profile-confirm-password',{autocomplete:'new-password',minLength:12}),
+      passwordError
+    ],'Change password',async (data,node)=>{
+      if(data.new_password!==data.confirmation)throw new Error('The new passwords do not match.');
+      try{
+        await api('/users/me/password','PUT',{current_password:data.current_password,new_password:data.new_password});
+      }catch(error){
+        if(error.status===404)throw new Error(updateRequired);
+        throw error;
+      }
+      node.reset();
+      node.querySelectorAll('button[aria-pressed="true"]').forEach(toggle=>toggle.click());
+      notice('Password changed. Use your new password the next time you sign in.');
+    });
+    passwordForm.classList.add('password-settings');
+    passwordOptions=[element('p','Use 12 to 128 characters. Changing your password signs you out on other devices.'),passwordForm];
+  }catch(error){
+    if(error.status!==404)throw error;
+    passwordOptions=element('p',updateRequired,{className:'muted'});
+  }
+  return [intro('Profile','Manage your display name, sign-in email, and password.'),
+    box([element('h2','Display name'),nameForm]),
+    box([element('h2','Sign-in email'),element('p','Enter your current password to change your email. An email change signs you out on other devices.'),emailForm]),
+    box([element('h2','Password'),passwordOptions])];
 }
 const views={dashboard,catalog,requests,loans,notifications,profile};
 const staffViews={categories,borrowers,reports,policy};

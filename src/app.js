@@ -53,7 +53,7 @@ export function createApp(db, reminders, options = {}) {
     if(error instanceof HttpError) return res.status(error.status).json({error:error.message});
     if(error.code==='23505') return res.status(409).json({error:error.constraint==='books_isbn_key'
       ? 'This ISBN already belongs to a catalog record. Edit the active book or restore it from Archived books.'
-      : 'A matching record already exists.'});
+      : error.constraint==='users_email_key' ? 'This email is already in use.' : 'A matching record already exists.'});
     if(error.code==='23503') return res.status(409).json({error:'This record is linked to other records, or the selected record no longer exists.'});
     if(error.status===400 || error.status===413) return res.status(error.status).json({error:'Invalid JSON or request size.'});
     console.error('Request failed',req.method,error.code ?? error.name);

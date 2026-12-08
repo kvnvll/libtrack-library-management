@@ -38,8 +38,15 @@ const inboxQuery=`
     WHEN 'announcement' THEN coalesce(p.announcements,true)
     ELSE true END
   UNION ALL
-  SELECT 'reminder',n.id,n.kind,CASE n.kind WHEN 'overdue' THEN 'Book overdue' ELSE 'Due date reminder' END,
-    b.title || ' is due ' || l.due_on::text || ' (Philippine time).','loans',l.id,NULL,n.created_at,n.read_at
+  SELECT 'reminder',n.id,n.kind,
+    CASE WHEN n.kind='overdue' AND l.daily_fine_centavos>0 THEN 'Overdue book — late fine applied'
+         WHEN n.kind='overdue' THEN 'Book overdue' ELSE 'Due date reminder' END,
+    CASE WHEN n.kind='overdue' AND l.daily_fine_centavos>0 THEN
+      b.title || ' was ' || ((n.created_at AT TIME ZONE 'Asia/Manila')::date-l.due_on) ||
+      ' days overdue when this notice was created. Fine then: ₱' ||
+      to_char(((n.created_at AT TIME ZONE 'Asia/Manila')::date-l.due_on)::numeric*l.daily_fine_centavos/100,'FM999999999999990.00') ||
+      ' at ₱' || to_char(l.daily_fine_centavos::numeric/100,'FM999990.00') || ' per day. Open Loans for the latest amount.'
+    ELSE b.title || ' is due ' || l.due_on::text || ' (Philippine time).' END,'loans',l.id,NULL,n.created_at,n.read_at
   FROM notifications n JOIN borrowing_transactions l ON l.id=n.transaction_id
   JOIN borrowing_requests q ON q.id=l.request_id JOIN books b ON b.id=q.book_id
   WHERE $2='borrower' AND q.borrower_id=$1`;

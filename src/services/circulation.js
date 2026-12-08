@@ -1,8 +1,10 @@
 import { transaction } from '../db/index.js';
 import { HttpError, row } from '../utils/errors.js';
+import { peso, overdueDays, fineAmount } from './fines.js';
 import { publishActivity } from './activity-notifications.js';
 
-export const today = "(now() AT TIME ZONE 'Asia/Manila')::date";
+export { today } from './fines.js';
+import { today } from './fines.js';
 export async function audit(db, actor, action, id) {
   await db.query('INSERT INTO audit_logs(actor_id,action,record_id) VALUES($1,$2,$3)', [actor, action, id]);
 }
@@ -18,7 +20,8 @@ export async function notifyAvailability(db,book,previousAvailable){
 const requestDetails = 'SELECT r.*, b.title, u.name AS borrower FROM borrowing_requests r JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id';
 export const loanDetails = `SELECT l.id,r.borrower_id,b.id AS book_id,b.title,b.author,b.cover_id,u.name AS borrower,l.issued_on::text,l.due_on::text,l.returned_on::text,
  CASE WHEN l.returned_on IS NOT NULL THEN 'returned' WHEN l.due_on<${today} THEN 'overdue' ELSE 'borrowed' END AS status,
- greatest(coalesce(l.returned_on,${today})-l.due_on,0) AS overdue_days
+ ${overdueDays} AS overdue_days, l.daily_fine_centavos,
+ ${fineAmount}::text AS fine_centavos, l.final_fine_centavos::text
  FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id`;
 
 export async function listCirculation(db, user, loans) {
@@ -91,8 +94,9 @@ export function issueBook(db, actor, requestId) {
     if (count >= policy.max_loans) throw new HttpError(409,'Borrower has reached the active loan limit.');
     const reserved = await client.query('UPDATE books SET available=available-1 WHERE id=$1 AND NOT archived AND available>0 RETURNING title,available',[request.book_id]);
     if (!reserved.rows.length) throw new HttpError(409,'All copies are unavailable.');
-    const issued = await row(client,`INSERT INTO borrowing_transactions(request_id,issued_on,due_on)
-      VALUES($1,${today},${today}+$2::int) RETURNING id,issued_on::text,due_on::text`,[requestId,policy.loan_days]);
+    const issued = await row(client,`INSERT INTO borrowing_transactions(request_id,issued_on,due_on,daily_fine_centavos)
+      VALUES($1,${today},${today}+$2::int,$3) RETURNING id,issued_on::text,due_on::text,daily_fine_centavos`,
+      [requestId,policy.loan_days,policy.fine_enabled ? policy.daily_fine_centavos : 0]);
     await client.query("UPDATE borrowing_requests SET status='issued' WHERE id=$1",[requestId]);
     await audit(client,actor,'issued',issued.id);
     await publishActivity(client,{recipientId:request.borrower_id,kind:'issued',title:'Book issued',
@@ -113,17 +117,25 @@ export function issueBook(db, actor, requestId) {
   });
 }
 
-export function returnBook(db, actor, id) {
+export function returnBook(db, actor, id, expectedFine) {
   return transaction(db, async client => {
-    const loan = await row(client,`SELECT l.returned_on,r.book_id,r.borrower_id FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id
+    const loan = await row(client,`SELECT l.returned_on,r.book_id,r.borrower_id,l.daily_fine_centavos,${fineAmount}::text AS fine_centavos FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id
       WHERE l.id=$1 FOR UPDATE OF l`,[id]);
     if (loan.returned_on) throw new HttpError(409,'This loan has already been returned.');
-    const returned = await row(client,`UPDATE borrowing_transactions SET returned_on=${today} WHERE id=$1 RETURNING id,returned_on::text`,[id]);
+    if (expectedFine !== undefined && expectedFine !== loan.fine_centavos) {
+      throw new HttpError(409,'The fine changed. Reopen the return confirmation for the latest amount.');
+    }
+    const returned = await row(client,`UPDATE borrowing_transactions SET returned_on=${today},
+      final_overdue_days=greatest(${today}-due_on,0),
+      final_fine_centavos=greatest(${today}-due_on,0)::bigint*daily_fine_centavos
+      WHERE id=$1 RETURNING id,returned_on::text,final_overdue_days,final_fine_centavos::text`,[id]);
     const book=await row(client,'UPDATE books SET available=available+1 WHERE id=$1 RETURNING id,title,available,cover_id',[loan.book_id]);
     await client.query("UPDATE notifications SET email_status='skipped' WHERE transaction_id=$1 AND email_status IN ('pending','unconfigured')",[id]);
     await audit(client,actor,'returned',id);
     await publishActivity(client,{recipientId:loan.borrower_id,kind:'returned',title:'Return recorded',
-      message:book.title+' was returned. It remains in your borrowing history.',destination:'loans',entityId:id});
+      message:BigInt(returned.final_fine_centavos)>0n
+        ? book.title+' was returned. '+returned.final_overdue_days+' overdue days × '+peso(loan.daily_fine_centavos)+' per day. Final late fine: '+peso(returned.final_fine_centavos)+'.'
+        : book.title+' was returned. It remains in your borrowing history.',destination:'loans',entityId:id});
     await notifyAvailability(client,book,book.available-1);
     return returned;
   });

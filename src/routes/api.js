@@ -1,23 +1,30 @@
 import { Router } from 'express';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { decimalPesos, fineAmount, peso } from '../services/fines.js';
 import rateLimit from 'express-rate-limit';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { transaction } from '../db/index.js';
 import { HttpError, row } from '../utils/errors.js';
 import { authenticate, requireRole, identity, hashPassword, checkPassword, startSession, digest, sessionToken, cookieOptions } from '../services/auth.js';
-import { audit, cancelOwnRequest, issueBook, listCirculation, notifyAvailability, requestBook, returnBook, reviewRequest, today } from '../services/circulation.js';
+import { audit, cancelOwnRequest, issueBook, listCirculation, loanDetails, notifyAvailability, requestBook, returnBook, reviewRequest, today } from '../services/circulation.js';
 import { bookCover, bookLookup } from '../services/lookup.js';
 import { archiveInbox,getPreferences,inboxSnapshot,listActivity,listInbox,markActivityRead,markAllInboxRead,markInboxRead,publishActivity,savePreferences,unreadCount } from '../services/activity-notifications.js';
 
 const text = max => z.string().trim().min(1).max(max);
-const email = z.email().max(254).transform(value => value.toLowerCase());
+const email = z.string().trim().pipe(z.email().max(254)).transform(value => value.toLowerCase());
 const password = z.string().min(12).max(128);
+const passwordChange = z.object({current_password:z.string().min(1).max(128),new_password:password}).strict();
 const id = z.number().int().min(1).max(2147483647);
 const pathId = request => id.parse(Number(request.params.id));
 const isbn = z.string().trim().transform(value=>value.replace(/[ -]/g,'').toUpperCase()).pipe(z.string().regex(/^(?:\d{9}[\dX]|\d{13})$/,'Enter a 10- or 13-character ISBN.'));
 const named = z.object({ name:text(100) }).strict();
 const emptyBody = z.object({}).strict();
 const credentials = z.object({ email, password });
+const profileUpdate = z.object({ name:text(100).optional(), email:email.optional(), current_password:z.string().max(128).optional() }).strict()
+  .refine(data=>data.name!==undefined || data.email!==undefined,'Provide a name or email to update.');
 const book = z.object({title:text(200),author:text(200),category_id:id,total:z.number().int().min(1).max(1000),
   isbn:isbn.nullable(),publisher:z.string().trim().max(200),cover_id:id.nullable()}).strict();
 const librarian = requireRole('librarian');
@@ -37,6 +44,8 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
   const api = Router();
   const authThrottle = rateLimit({ windowMs: 15*60000, limit: 40, standardHeaders:'draft-8', legacyHeaders:false,
     message:{error:'Too many sign-in attempts. Try again later.'} });
+  const passwordThrottle = rateLimit({windowMs:15*60000,limit:10,keyGenerator:req=>String(req.user.id),
+    standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many password change attempts. Try again later.'}});
   const lookup = bookLookup(fetcher);
 
   api.post('/reminder-runs', async (req,res) => {
@@ -63,12 +72,15 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
 
   api.post('/auth/login', authThrottle, async (req,res) => {
     const data = credentials.strict().parse(req.body);
-    const { rows:[user] } = await db.query('SELECT '+identity+',password_hash FROM users WHERE email=$1',[data.email]);
-    if (!await checkPassword(data.password,user?.password_hash) || !user.enabled) throw new HttpError(401,'Invalid sign-in details.');
-    const token = sessionToken(req);
-    if (token) await db.query('DELETE FROM sessions WHERE token_hash=$1',[digest(token)]);
-    await startSession(db,res,user.id);
-    const {password_hash,...profile}=user;
+    const profile=await transaction(db,async client=>{
+      const {rows:[user]}=await client.query('SELECT '+identity+',password_hash FROM users WHERE email=$1 FOR UPDATE',[data.email]);
+      if (!await checkPassword(data.password,user?.password_hash) || !user.enabled) throw new HttpError(401,'Invalid sign-in details.');
+      const token=sessionToken(req);
+      if(token) await client.query('DELETE FROM sessions WHERE token_hash=$1',[digest(token)]);
+      await startSession(client,res,user.id);
+      const {password_hash,...publicProfile}=user;
+      return publicProfile;
+    });
     res.json(profile);
   });
 
@@ -80,8 +92,36 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
   });
   api.get('/users/me',(req,res)=>res.json(req.user));
   api.put('/users/me',async (req,res)=>{
-    const data = named.parse(req.body);
-    res.json(await row(db,'UPDATE users SET name=$1 WHERE id=$2 RETURNING '+identity,[data.name,req.user.id]));
+    const data=profileUpdate.parse(req.body);
+    const profile=await transaction(db,async client=>{
+      const account=await row(client,'SELECT email,password_hash FROM users WHERE id=$1 AND enabled FOR UPDATE',[req.user.id]);
+      const emailChanged=data.email!==undefined && data.email!==account.email;
+      if(emailChanged){
+        if(!data.current_password)throw new HttpError(400,'Enter your current password to change your email.');
+        if(!await checkPassword(data.current_password,account.password_hash))throw new HttpError(403,'Current password is incorrect.');
+      }
+      const updated=await row(client,'UPDATE users SET name=coalesce($1,name),email=coalesce($2,email) WHERE id=$3 RETURNING '+identity,
+        [data.name??null,data.email??null,req.user.id]);
+      if(emailChanged){
+        await client.query('DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2',[req.user.id,digest(sessionToken(req))]);
+        await audit(client,req.user.id,'changed_email',req.user.id);
+      }
+      return updated;
+    });
+    res.json(profile);
+  });
+  api.get('/users/me/password',(_req,res)=>res.sendStatus(204));
+  api.put('/users/me/password',passwordThrottle,async (req,res)=>{
+    const {current_password:current,new_password:next}=passwordChange.parse(req.body);
+    await transaction(db,async client=>{
+      const {password_hash:previous}=await row(client,'SELECT password_hash FROM users WHERE id=$1 AND enabled FOR UPDATE',[req.user.id]);
+      if(!await checkPassword(current,previous))throw new HttpError(403,'Current password is incorrect.');
+      if(current===next)throw new HttpError(400,'Choose a password different from your current password.');
+      await client.query('UPDATE users SET password_hash=$1 WHERE id=$2',[await hashPassword(next),req.user.id]);
+      await client.query('DELETE FROM sessions WHERE user_id=$1 AND token_hash<>$2',[req.user.id,digest(sessionToken(req))]);
+      await audit(client,req.user.id,'changed_password',req.user.id);
+    });
+    res.sendStatus(204);
   });
   api.get('/users',librarian,async (req,res)=>res.json((await db.query("SELECT "+identity+" FROM users WHERE role='borrower' ORDER BY name,id")).rows));
   api.patch('/users/:id',librarian,async (req,res)=>{
@@ -197,9 +237,20 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const {request_id}=z.object({request_id:id}).strict().parse(req.body);
     res.status(201).json(await issueBook(db,req.user.id,request_id));
   });
+  api.get('/returns/:id/preview',librarian,async(req,res)=>{
+    const loan=await row(db,loanDetails+' WHERE l.id=$1',[pathId(req)]);
+    if(loan.returned_on)throw new HttpError(409,'This loan has already been returned.');
+    res.json(loan);
+  });
+  api.get('/users/:id/loans',librarian,async(req,res)=>{
+    const borrowerId=pathId(req);
+    await row(db,"SELECT id FROM users WHERE id=$1 AND role='borrower'",[borrowerId]);
+    res.json(await listCirculation(db,{role:'borrower',id:borrowerId},true));
+  });
   api.post('/returns',librarian,async(req,res)=>{
-    const {transaction_id}=z.object({transaction_id:id}).strict().parse(req.body);
-    res.status(201).json(await returnBook(db,req.user.id,transaction_id));
+    const {transaction_id,expected_fine_centavos}=z.object({transaction_id:id,
+      expected_fine_centavos:z.string().regex(/^\d{1,18}$/).optional()}).strict().parse(req.body);
+    res.status(201).json(await returnBook(db,req.user.id,transaction_id,expected_fine_centavos));
   });
 
   api.post('/notifications/runs',librarian,async(req,res)=>{
@@ -296,15 +347,19 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     res.json(await row(db,`UPDATE notifications n SET read_at=coalesce(read_at,now()) FROM borrowing_transactions l, borrowing_requests r
       WHERE n.id=$1 AND l.id=n.transaction_id AND r.id=l.request_id AND r.borrower_id=$2 RETURNING n.id,n.read_at`,[pathId(req),req.user.id]));
   });
-  api.get('/policy',async(req,res)=>res.json(await row(db,'SELECT loan_days,max_loans FROM policies WHERE id=1')));
+  api.get('/policy',async(req,res)=>res.json(await row(db,'SELECT loan_days,max_loans,fine_enabled,daily_fine_centavos FROM policies WHERE id=1')));
   api.put('/policy',librarian,async(req,res)=>{
-    const data=z.object({loan_days:z.number().int().min(1).max(90),max_loans:z.number().int().min(1).max(20)}).strict().parse(req.body);
+    const data=z.object({loan_days:z.number().int().min(1).max(90),max_loans:z.number().int().min(1).max(20),
+      fine_enabled:z.boolean().optional(),daily_fine_centavos:z.number().int().min(0).max(1000000).optional()}).strict().parse(req.body);
     const policy=await transaction(db,async client=>{
-      const current=await row(client,'SELECT loan_days,max_loans FROM policies WHERE id=1 FOR UPDATE');
-      if(current.loan_days===data.loan_days&&current.max_loans===data.max_loans)return current;
-      const updated=await row(client,'UPDATE policies SET loan_days=$1,max_loans=$2 WHERE id=1 RETURNING loan_days,max_loans',[data.loan_days,data.max_loans]);
+      const current=await row(client,'SELECT loan_days,max_loans,fine_enabled,daily_fine_centavos FROM policies WHERE id=1 FOR UPDATE');
+      const enabled=data.fine_enabled??current.fine_enabled;
+      const rate=data.daily_fine_centavos??current.daily_fine_centavos;
+      if(current.loan_days===data.loan_days&&current.max_loans===data.max_loans&&current.fine_enabled===enabled&&current.daily_fine_centavos===rate)return current;
+      const updated=await row(client,`UPDATE policies SET loan_days=$1,max_loans=$2,fine_enabled=$3,daily_fine_centavos=$4
+        WHERE id=1 RETURNING loan_days,max_loans,fine_enabled,daily_fine_centavos`,[data.loan_days,data.max_loans,enabled,rate]);
       await publishActivity(client,{audience:'borrower',kind:'policy',title:'Borrowing policy updated',
-        message:'New loans are due in '+updated.loan_days+' days. The active loan limit is '+updated.max_loans+'.',destination:'loans'});
+        message:'New loans are due in '+updated.loan_days+' days. The active loan limit is '+updated.max_loans+'. '+(enabled?'New loans accrue '+peso(rate)+' per overdue day.':'New loans do not accrue late fines.')+' Existing loan rates stay the same.',destination:'loans'});
       return updated;
     });
     res.json(policy);
@@ -313,8 +368,19 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const report=await listCirculation(db,req.user,true);
     if(req.query.format!=='csv') return res.json(report);
     const keys=['id','borrower','title','status','issued_on','due_on','returned_on','overdue_days'];
-    res.attachment('libtrack-circulation.csv').type('text/csv').send(
-      [keys.join(','),...report.map(record=>keys.map(key=>csvCell(record[key])).join(','))].join('\r\n'));
+    keys.push('daily_fine_php','late_fine_php','final_fine_php');
+    const directory=await mkdtemp(join(tmpdir(),'libtrack-report-'));
+    try {
+      const reportFile=join(directory,'libtrack-circulation.csv');
+      const rows=report.map(record=>({...record,daily_fine_php:decimalPesos(record.daily_fine_centavos),
+        late_fine_php:decimalPesos(record.fine_centavos),
+        final_fine_php:record.final_fine_centavos===null?'':decimalPesos(record.final_fine_centavos)}));
+      await writeFile(reportFile,[keys.join(','),...rows.map(record=>keys.map(key=>csvCell(record[key])).join(','))].join('\r\n'),{mode:0o600,flag:'wx'});
+      res.set('Cache-Control','private, no-store');
+      await new Promise((resolve,reject)=>res.download(reportFile,error=>error?reject(error):resolve()));
+    } finally {
+      await rm(directory,{recursive:true,force:true,maxRetries:3});
+    }
   });
   api.get('/dashboard',async(req,res)=>{
     const own=req.user.role==='borrower';
@@ -322,7 +388,10 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const condition=own?' WHERE r.borrower_id=$1':'';
     const totals=await row(db,`SELECT count(*) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL)::int AS active,
       count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today})::int AS overdue,
-      count(*) FILTER(WHERE r.status='pending')::int AS pending
+      count(*) FILTER(WHERE r.status='pending')::int AS pending,
+      count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today} AND l.daily_fine_centavos>0)::int AS overdue_with_fines,
+      coalesce(sum(${fineAmount}) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL),0)::text AS active_fine_centavos,
+      coalesce(sum(${fineAmount}) FILTER(WHERE l.id IS NOT NULL),0)::text AS total_fine_centavos
       FROM borrowing_requests r LEFT JOIN borrowing_transactions l ON l.request_id=r.id`+condition,params);
     const inventory=await row(db,'SELECT count(*)::int AS titles,coalesce(sum(available),0)::int AS available FROM books WHERE NOT archived');
     res.json({...totals,...inventory});
