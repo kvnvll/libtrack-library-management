@@ -11,16 +11,29 @@ if(!process.env.DATABASE_URL && process.env.NODE_ENV!=='production'){
 async function startHostedServer() {
   const port = Number(process.env.PORT ?? 3000);
   const proxy = process.env.NODE_ENV==='production';
-  if(proxy && !process.env.APP_ORIGIN?.startsWith('https://')) throw new Error('Set an HTTPS APP_ORIGIN for production.');
+  const origin=process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || (!proxy?'http://localhost:'+port:'');
+  if(proxy){
+    let parsed;
+    try { parsed=new URL(origin); } catch {}
+    if(parsed?.protocol!=='https:' || parsed.origin!==origin) throw new Error('Set APP_ORIGIN to the exact HTTPS service origin without a trailing slash.');
+  }
   const db = createDatabase();
   db.on('error',error=>console.error('Idle database connection failed',error.code ?? error.name));
-  const {rowCount}=await db.query('SELECT 1 FROM policies WHERE id=1');
-  if(rowCount!==1)throw new Error('Apply the LibTrack schema with npm run migrate before starting.');
+  try {
+    const {rowCount}=await db.query(`SELECT 1 FROM policies p WHERE p.id=1
+      AND p.fine_enabled IS NOT NULL AND p.daily_fine_centavos IS NOT NULL
+      AND to_regclass('notification_archives') IS NOT NULL
+      AND to_regclass('library_announcements') IS NOT NULL`);
+    if(rowCount!==1)throw Object.assign(new Error(),{code:'SCHEMA_NOT_READY'});
+  } catch(error) {
+    await db.end();
+    throw new Error('Database startup check failed ('+(error.code??error.name)+'). Verify TLS and run npm run migrate.');
+  }
   const run = reminderRunner(db,{key:process.env.RESEND_API_KEY,from:process.env.MAIL_FROM});
   const catchUp = () => run().catch(()=>{});
-  const app=createApp(db,run,{origin:process.env.APP_ORIGIN ?? 'http://localhost:'+port,proxy,
+  const app=createApp(db,run,{origin,proxy,
     reminderSecret:process.env.REMINDER_SECRET});
-  const server = app.listen(port,()=>{
+  const server = app.listen(port,proxy?'0.0.0.0':'localhost',()=>{
     console.log('LibTrack listening on port '+port);
     void catchUp();
   });

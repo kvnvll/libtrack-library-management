@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import pg from 'pg';
+import { createDatabase } from '../src/db/index.js';
 import { issueBook, requestBook, returnBook, reviewRequest } from '../src/services/circulation.js';
 
 const url=process.env.LIBTRACK_TEST_DATABASE_URL;
 
 test('native PostgreSQL serializes competing issues and preserves inventory', {skip:!url}, async t=>{
-  const db=new pg.Pool({connectionString:url,connectionTimeoutMillis:30000,max:4});
+  const db=createDatabase(url);
   const namespace='libtrack_test_'+randomUUID().replaceAll('-','');
   let created=false;
   t.after(async()=>{

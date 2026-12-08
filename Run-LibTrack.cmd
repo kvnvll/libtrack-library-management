@@ -14,7 +14,11 @@ if not exist "node_modules\@electric-sql\pglite\package.json" (
     exit /b 1
   )
 )
-node scripts\preview.mjs
+if exist ".env.local-demo" (
+  node --env-file=.env.local-demo scripts\preview.mjs
+) else (
+  node scripts\preview.mjs
+)
 set "result=%errorlevel%"
 pause
 exit /b %result%

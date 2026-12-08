@@ -293,7 +293,7 @@ Render documents 750 free instance hours per workspace per month, idle spin-down
 
 The [final audit](docs/final-system-audit.md) records the actual local release checks, remaining hosted-verification steps, publication commands, and instructor compliance matrix.
 
-Use a separate hosted demonstration database. Store the connection string and scheduler/email secrets in provider settings. Use verified TLS for hosted PostgreSQL. Apply the migration before deploying an upgrade. Keep `DEMO_PASSWORD` in the environment that runs the seed. Changing it later leaves existing seeded account passwords unchanged. Render and Supabase provisioning, production TLS and cookies, remote scheduling, and real email delivery still require verification.
+Use a separate hosted demonstration database. Follow the [Supabase and Render setup](docs/production-deployment.md). Store the connection string and scheduler/email secrets in provider settings. Use verified TLS for hosted PostgreSQL. Apply the migration before deploying an upgrade. Keep `DEMO_PASSWORD` in the environment that runs the seed. Changing it later leaves existing seeded account passwords unchanged. Render and Supabase provisioning, production TLS and cookies, remote scheduling, and real email delivery still require verification.
 
 ## 14. AI Slop vs. engineered comparison
 

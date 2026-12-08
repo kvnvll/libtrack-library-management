@@ -11,6 +11,7 @@ test('HTTP validation, role checks, registration, access scope and repeatable se
   t.after(()=>db.close());
   assert.equal(await seedData(db,'For testing only 2026'),true);
   assert.equal(await seedData(db,'For testing only 2026'),false);
+  assert.equal((await db.query('SELECT count(*)::int AS count FROM activity_notifications')).rows[0].count,20);
   const rows=await db.query('SELECT role,count(*)::int AS count FROM users GROUP BY role ORDER BY role');
   assert.deepEqual(rows.rows,[{role:'borrower',count:20},{role:'librarian',count:20}]);
   const origin='http://localhost:3000';

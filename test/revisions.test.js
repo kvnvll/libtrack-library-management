@@ -251,7 +251,7 @@ test('catalog CRUD, duplicate ISBN ownership, role checks, history and archive r
   await staffRequest('PUT',path,400,{...draft,total:1001});
   await staffRequest('POST','/returns',201,{transaction_id:loan.id});
   assert.deepEqual((await studentRequest('GET','/notifications/activity',200)).data.map(item=>item.kind),
-    ['returned','issued','approved','submitted','new_book']);
+    ['returned','issued','approved','submitted','new_book','issued']);
   await staffRequest('DELETE',path,204);
   await studentRequest('GET',path,404);
   await studentRequest('GET','/external/covers/33',404);

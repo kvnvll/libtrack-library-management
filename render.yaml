@@ -11,15 +11,11 @@ services:
         value: 24.19.0
       - key: NODE_ENV
         value: production
-      - key: APP_ORIGIN
-        sync: false
       - key: DATABASE_URL
         sync: false
+      - key: DATABASE_CA_FILE
+        value: /etc/secrets/supabase-ca.pem
       - key: REMINDER_SECRET
         sync: false
-      - key: RESEND_API_KEY
-        sync: false
-      - key: MAIL_FROM
-        sync: false
-      - key: OPEN_LIBRARY_CONTACT
-        sync: false
+      # Set APP_ORIGIN only for a custom domain. Render supplies RENDER_EXTERNAL_URL.
+      # Optional dashboard variables: RESEND_API_KEY, MAIL_FROM, OPEN_LIBRARY_CONTACT.
