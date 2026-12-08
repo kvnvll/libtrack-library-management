@@ -1,6 +1,6 @@
 # Team collaboration
 
-LibTrack has a dedicated local Git repository initialized on `main`. The repository has no commits or verified remote contributions yet. The team can connect its authorized GitHub repository after review.
+LibTrack's default branch is `main`. Before starting a contribution, update your local `main` from `origin/main` and create a feature branch. Push your branch and open a pull request targeting `main` so a teammate can review the changes.
 
 | Proposed branch | Review scope |
 | --- | --- |
