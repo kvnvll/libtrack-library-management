@@ -1,0 +1,6 @@
+{
+  "isbn": "9780141439518",
+  "title": "Pride and Prejudice",
+  "publish_date": "2003",
+  "source": "https://openlibrary.org/api/books?format=json&jscmd=data&bibkeys=ISBN:9780141439518"
+}

@@ -1,0 +1,331 @@
+import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
+import { transaction } from '../db/index.js';
+import { HttpError, row } from '../utils/errors.js';
+import { authenticate, requireRole, identity, hashPassword, checkPassword, startSession, digest, sessionToken, cookieOptions } from '../services/auth.js';
+import { audit, cancelOwnRequest, issueBook, listCirculation, notifyAvailability, requestBook, returnBook, reviewRequest, today } from '../services/circulation.js';
+import { bookCover, bookLookup } from '../services/lookup.js';
+import { archiveInbox,getPreferences,inboxSnapshot,listActivity,listInbox,markActivityRead,markAllInboxRead,markInboxRead,publishActivity,savePreferences,unreadCount } from '../services/activity-notifications.js';
+
+const text = max => z.string().trim().min(1).max(max);
+const email = z.email().max(254).transform(value => value.toLowerCase());
+const password = z.string().min(12).max(128);
+const id = z.number().int().min(1).max(2147483647);
+const pathId = request => id.parse(Number(request.params.id));
+const isbn = z.string().trim().transform(value=>value.replace(/[ -]/g,'').toUpperCase()).pipe(z.string().regex(/^(?:\d{9}[\dX]|\d{13})$/,'Enter a 10- or 13-character ISBN.'));
+const named = z.object({ name:text(100) }).strict();
+const emptyBody = z.object({}).strict();
+const credentials = z.object({ email, password });
+const book = z.object({title:text(200),author:text(200),category_id:id,total:z.number().int().min(1).max(1000),
+  isbn:isbn.nullable(),publisher:z.string().trim().max(200),cover_id:id.nullable()}).strict();
+const librarian = requireRole('librarian');
+const borrower = requireRole('borrower');
+const catalog = `SELECT b.*,c.name AS category FROM books b JOIN categories c ON c.id=b.category_id`;
+const noticeList = `SELECT n.id,n.kind,n.created_at,n.read_at,n.email_status,r.borrower_id,b.title,l.due_on::text
+  FROM notifications n JOIN borrowing_transactions l ON l.id=n.transaction_id
+  JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id`;
+
+function csvCell(value) {
+  let content = String(value ?? '');
+  if (/^[\t\r\n]|^\s*[=+@-]/u.test(content)) content = "'" + content;
+  return '"' + content.replaceAll('"','""') + '"';
+}
+
+export function apiRoutes(db, reminders, { reminderSecret, fetcher, notificationStreams=new Set() } = {}) {
+  const api = Router();
+  const authThrottle = rateLimit({ windowMs: 15*60000, limit: 40, standardHeaders:'draft-8', legacyHeaders:false,
+    message:{error:'Too many sign-in attempts. Try again later.'} });
+  const lookup = bookLookup(fetcher);
+
+  api.post('/reminder-runs', async (req,res) => {
+    const supplied = req.get('authorization') ?? '';
+    const expected = 'Bearer ' + reminderSecret;
+    if (!reminderSecret || Buffer.byteLength(supplied) !== Buffer.byteLength(expected) ||
+      !timingSafeEqual(Buffer.from(supplied),Buffer.from(expected))) throw new HttpError(401,'Invalid scheduler credentials.');
+    emptyBody.parse(req.body??{});
+    res.json(await reminders());
+  });
+
+  api.post('/auth/register', authThrottle, async (req,res) => {
+    const data = credentials.extend({name:text(100)}).strict().parse(req.body);
+    const hash=await hashPassword(data.password);
+    const user=await transaction(db,async client=>{
+      const created=await row(client,'INSERT INTO users(name,email,password_hash) VALUES($1,$2,$3) RETURNING '+identity,[data.name,data.email,hash]);
+      await publishActivity(client,{audience:'librarian',kind:'registration',title:'New student registered',
+        message:created.name+' created a borrower account.',destination:'requests'});
+      return created;
+    });
+    await startSession(db,res,user.id);
+    res.status(201).json(user);
+  });
+
+  api.post('/auth/login', authThrottle, async (req,res) => {
+    const data = credentials.strict().parse(req.body);
+    const { rows:[user] } = await db.query('SELECT '+identity+',password_hash FROM users WHERE email=$1',[data.email]);
+    if (!await checkPassword(data.password,user?.password_hash) || !user.enabled) throw new HttpError(401,'Invalid sign-in details.');
+    const token = sessionToken(req);
+    if (token) await db.query('DELETE FROM sessions WHERE token_hash=$1',[digest(token)]);
+    await startSession(db,res,user.id);
+    const {password_hash,...profile}=user;
+    res.json(profile);
+  });
+
+  api.use(authenticate(db));
+  api.post('/auth/logout', async (req,res) => {
+    emptyBody.parse(req.body??{});
+    await db.query('DELETE FROM sessions WHERE token_hash=$1',[digest(sessionToken(req))]);
+    res.clearCookie('libtrack',cookieOptions).sendStatus(204);
+  });
+  api.get('/users/me',(req,res)=>res.json(req.user));
+  api.put('/users/me',async (req,res)=>{
+    const data = named.parse(req.body);
+    res.json(await row(db,'UPDATE users SET name=$1 WHERE id=$2 RETURNING '+identity,[data.name,req.user.id]));
+  });
+  api.get('/users',librarian,async (req,res)=>res.json((await db.query("SELECT "+identity+" FROM users WHERE role='borrower' ORDER BY name,id")).rows));
+  api.patch('/users/:id',librarian,async (req,res)=>{
+    const {enabled}=z.object({enabled:z.boolean()}).strict().parse(req.body);
+    const result = await transaction(db, async client => {
+      const userId=pathId(req);
+      const previous=await row(client,"SELECT "+identity+" FROM users WHERE id=$1 AND role='borrower' FOR UPDATE",[userId]);
+      if(previous.enabled===enabled)return previous;
+      const profile=await row(client,'UPDATE users SET enabled=$1 WHERE id=$2 RETURNING '+identity,[enabled,userId]);
+      if (!enabled) await client.query('DELETE FROM sessions WHERE user_id=$1',[profile.id]);
+      await audit(client,req.user.id,enabled?'enabled_user':'disabled_user',profile.id);
+      await publishActivity(client,{recipientId:profile.id,kind:'account',title:'Borrower account updated',
+        message:enabled?'Your borrower account was re-enabled.':'Your borrower account was disabled.',destination:'requests'});
+      return profile;
+    });
+    res.json(result);
+  });
+
+  api.get('/categories',async (req,res)=>res.json((await db.query('SELECT * FROM categories ORDER BY name')).rows));
+  api.post('/categories',librarian,async (req,res)=>{
+    const {name}=named.parse(req.body);
+    res.status(201).json(await row(db,'INSERT INTO categories(name) VALUES($1) RETURNING *',[name]));
+  });
+  api.put('/categories/:id',librarian,async (req,res)=>{
+    const {name}=named.parse(req.body);
+    res.json(await row(db,'UPDATE categories SET name=$1 WHERE id=$2 RETURNING *',[name,pathId(req)]));
+  });
+  api.delete('/categories/:id',librarian,async (req,res)=>{
+    await row(db,'DELETE FROM categories WHERE id=$1 RETURNING id',[pathId(req)]);
+    res.sendStatus(204);
+  });
+
+  api.get('/books',async (req,res)=>{
+    const q=z.string().trim().max(100).optional().parse(req.query.q) ?? '';
+    res.json((await db.query(catalog+" WHERE NOT b.archived AND (b.title ILIKE $1 OR b.author ILIKE $1 OR b.isbn ILIKE $1) ORDER BY b.title,b.id",['%'+q+'%'])).rows);
+  });
+  api.get('/books/archived',librarian,async (_req,res)=>{
+    res.json((await db.query(catalog+' WHERE b.archived ORDER BY b.title,b.id')).rows);
+  });
+  api.get('/books/:id',async (req,res)=>res.json(await row(db,catalog+' WHERE b.id=$1 AND NOT b.archived',[pathId(req)])));
+  api.post('/books',librarian,async (req,res)=>{
+    const data=book.parse(req.body);
+    const added=await transaction(db,async client=>{
+      const record=await row(client,`INSERT INTO books(title,author,category_id,total,available,isbn,publisher,cover_id)
+        VALUES($1,$2,$3,$4,$4,$5,$6,$7) RETURNING *`,[data.title,data.author,data.category_id,data.total,data.isbn,data.publisher,data.cover_id]);
+      await publishActivity(client,{audience:'borrower',kind:'new_book',title:'New in the catalog',
+        message:record.title+' by '+record.author+' is available. '+record.available+' copies in stock.',
+        destination:'catalog',entityId:record.id,coverId:record.cover_id});
+      return record;
+    });
+    res.status(201).json(added);
+  });
+  api.put('/books/:id',librarian,async (req,res)=>{
+    const data=book.parse(req.body);
+    const updated=await transaction(db,async client=>{
+      const existing=await row(client,'SELECT total,available FROM books WHERE id=$1 AND NOT archived FOR UPDATE',[pathId(req)]);
+      const active=existing.total-existing.available;
+      if(data.total<active) throw new HttpError(409,'Total copies cannot be below the number currently loaned.');
+      const record=await row(client,`UPDATE books SET title=$1,author=$2,category_id=$3,total=$4,available=$5,isbn=$6,publisher=$7,cover_id=$8
+        WHERE id=$9 RETURNING *`,[data.title,data.author,data.category_id,data.total,data.total-active,data.isbn,data.publisher,data.cover_id,pathId(req)]);
+      await notifyAvailability(client,record,existing.available);
+      return record;
+    });
+    res.json(updated);
+  });
+  api.delete('/books/:id',librarian,async (req,res)=>{
+    await transaction(db,async client=>{
+      const result=await row(client,'SELECT * FROM books WHERE id=$1 AND NOT archived FOR UPDATE',[pathId(req)]);
+      if(result.total!==result.available) throw new HttpError(409,'Return active loans before deleting this book.');
+      const open=await client.query("SELECT 1 FROM borrowing_requests WHERE book_id=$1 AND status IN ('pending','approved')",[pathId(req)]);
+      if(open.rows.length) throw new HttpError(409,'Resolve open requests before deleting this book.');
+      await client.query('UPDATE books SET archived=true WHERE id=$1',[pathId(req)]);
+      await audit(client,req.user.id,'archived_book',pathId(req));
+    });
+    res.sendStatus(204);
+  });
+  api.patch('/books/:id/restore',librarian,async (req,res)=>{
+    emptyBody.parse(req.body);
+    const bookId=pathId(req);
+    const restored=await transaction(db,async client=>{
+      const existing=await row(client,'SELECT archived FROM books WHERE id=$1 FOR UPDATE',[bookId]);
+      if(!existing.archived)throw new HttpError(409,'This book is already in the active catalog.');
+      const record=await row(client,'UPDATE books SET archived=false WHERE id=$1 RETURNING *',[bookId]);
+      await audit(client,req.user.id,'restored_book',bookId);
+      return record;
+    });
+    res.json(restored);
+  });
+  api.get('/external/books/:isbn',librarian,async(req,res)=>res.json(await lookup(isbn.parse(req.params.isbn))));
+  api.get('/external/covers/:id',async(req,res)=>{
+    const coverId=pathId(req);
+    await row(db,'SELECT id FROM books WHERE cover_id=$1 AND NOT archived LIMIT 1',[coverId]);
+    const cover=await bookCover(coverId,fetcher);
+    res.set('Cache-Control','private, max-age=86400').type(cover.type).send(cover.data);
+  });
+
+  api.get('/borrowing-requests',async(req,res)=>res.json(await listCirculation(db,req.user,false)));
+  api.post('/borrowing-requests',borrower,async(req,res)=>{
+    const input=z.object({book_id:id}).strict().parse(req.body);
+    res.status(201).json(await requestBook(db,req.user.id,input.book_id));
+  });
+  api.patch('/borrowing-requests/:id',librarian,async(req,res)=>{
+    const {status,reason}=z.object({status:z.enum(['approved','rejected','cancelled']),reason:z.string().trim().max(400).optional()}).strict().parse(req.body);
+    if(reason&&status!=='rejected')throw new HttpError(400,'A reason is supported for rejected requests.');
+    res.json(await reviewRequest(db,req.user.id,pathId(req),status,reason));
+  });
+  api.post('/borrowing-requests/:id/cancel',borrower,async(req,res)=>{
+    emptyBody.parse(req.body);
+    res.json(await cancelOwnRequest(db,req.user.id,pathId(req)));
+  });
+  api.get('/borrowing-transactions',async(req,res)=>res.json(await listCirculation(db,req.user,true)));
+  api.post('/borrowing-transactions',librarian,async(req,res)=>{
+    const {request_id}=z.object({request_id:id}).strict().parse(req.body);
+    res.status(201).json(await issueBook(db,req.user.id,request_id));
+  });
+  api.post('/returns',librarian,async(req,res)=>{
+    const {transaction_id}=z.object({transaction_id:id}).strict().parse(req.body);
+    res.status(201).json(await returnBook(db,req.user.id,transaction_id));
+  });
+
+  api.post('/notifications/runs',librarian,async(req,res)=>{
+    emptyBody.parse(req.body);
+    res.json(await reminders());
+  });
+  api.get('/notifications',async(req,res)=>{
+    const own=req.user.role==='borrower';
+    res.json((await db.query(noticeList+(own?' WHERE r.borrower_id=$1':'')+' ORDER BY n.id DESC',own?[req.user.id]:[])).rows);
+  });
+  api.get('/notifications/activity',async(req,res)=>res.json(await listActivity(db,req.user)));
+  api.get('/notifications/unread',async(req,res)=>res.json({count:await unreadCount(db,req.user)}));
+  api.get('/notifications/state',async(req,res)=>res.json(await inboxSnapshot(db,req.user)));
+  api.get('/notifications/inbox',async(req,res)=>{
+    const query=z.object({status:z.enum(['all','unread','read','archived']).default('all'),
+      category:z.string().max(32).default(''),search:z.string().trim().max(100).default(''),
+      limit:z.coerce.number().int().min(1).max(50).default(20),offset:z.coerce.number().int().min(0).max(100000).default(0)}).strict().parse(req.query);
+    res.json(await listInbox(db,req.user,query));
+  });
+  api.get('/notifications/stream',async(req,res)=>{
+    res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform','X-Accel-Buffering':'no'});
+    res.flushHeaders();
+    res.write('retry: 3000\n\n');
+    notificationStreams.add(res);
+    const tokenHash=digest(sessionToken(req));
+    let previous;
+    let timer;
+    let closed=false;
+    res.on('close',()=>{closed=true;clearTimeout(timer);notificationStreams.delete(res);});
+    async function tick(){
+      if(closed)return;
+      try{
+        const {rows}=await db.query(`SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
+          WHERE s.token_hash=$1 AND s.expires_at>now() AND u.enabled`,[tokenHash]);
+        if(!rows.length){res.end('event: session-ended\ndata: {}\n\n');return;}
+        const state=JSON.stringify(await inboxSnapshot(db,req.user));
+        if(closed)return;
+        if(state!==previous){res.write('event: inbox\ndata: '+state+'\n\n');previous=state;}
+        else res.write(': heartbeat\n\n');
+      }catch{
+        if(!closed)res.end();
+        return;
+      }
+      timer=setTimeout(tick,2500);
+    }
+    await tick();
+  });
+  api.get('/notifications/preferences',async(req,res)=>res.json(await getPreferences(db,req.user)));
+  api.put('/notifications/preferences',async(req,res)=>{
+    const settings=z.object({popups:z.boolean(),new_books:z.boolean(),availability:z.boolean(),announcements:z.boolean(),sound:z.boolean(),email:z.boolean()}).strict().parse(req.body);
+    res.json(await savePreferences(db,req.user,settings));
+  });
+  api.patch('/notifications/inbox/:source/:id',async(req,res)=>{
+    const source=z.enum(['activity','reminder']).parse(req.params.source);
+    const action=z.object({action:z.enum(['read','archive'])}).strict().parse(req.body).action;
+    if(source==='reminder'&&req.user.role!=='borrower')throw new HttpError(404,'Record not found.');
+    res.json(await (action==='read'?markInboxRead:archiveInbox)(db,req.user,source,pathId(req)));
+  });
+  api.post('/notifications/read-all',async(req,res)=>{
+    emptyBody.parse(req.body);
+    await transaction(db,client=>markAllInboxRead(client,req.user));
+    res.sendStatus(204);
+  });
+
+  api.get('/announcements',librarian,async(req,res)=>{
+    const offset=z.coerce.number().int().min(0).max(100000).default(0).parse(req.query.offset);
+    res.json((await db.query('SELECT id,title,message,audience,created_at,archived_at FROM library_announcements ORDER BY id DESC LIMIT 20 OFFSET $1',[offset])).rows);
+  });
+  api.post('/announcements',librarian,async(req,res)=>{
+    const input=z.object({title:text(120),message:text(1200),audience:z.enum(['borrower','librarian','all'])}).strict().parse(req.body);
+    const announcement=await transaction(db,async client=>{
+      const published=await row(client,`INSERT INTO library_announcements(title,message,audience,author_id)
+        VALUES($1,$2,$3,$4) RETURNING id,title,message,audience,created_at,archived_at`,
+        [input.title,input.message,input.audience,req.user.id]);
+      for(const audience of input.audience==='all'?['borrower','librarian']:[input.audience]){
+        await publishActivity(client,{audience,kind:'announcement',title:input.title,message:input.message,
+          destination:'catalog',announcementId:published.id});
+      }
+      return published;
+    });
+    res.status(201).json(announcement);
+  });
+  api.patch('/announcements/:id',librarian,async(req,res)=>{
+    z.object({archived:z.literal(true)}).strict().parse(req.body);
+    res.json(await row(db,`UPDATE library_announcements SET archived_at=coalesce(archived_at,now())
+      WHERE id=$1 RETURNING id,archived_at`,[pathId(req)]));
+  });
+  api.patch('/notifications/activity/:id',async(req,res)=>{
+    z.object({read:z.literal(true)}).strict().parse(req.body);
+    res.json(await markActivityRead(db,req.user,pathId(req)));
+  });
+  api.patch('/notifications/:id',borrower,async(req,res)=>{
+    z.object({read:z.literal(true)}).strict().parse(req.body);
+    res.json(await row(db,`UPDATE notifications n SET read_at=coalesce(read_at,now()) FROM borrowing_transactions l, borrowing_requests r
+      WHERE n.id=$1 AND l.id=n.transaction_id AND r.id=l.request_id AND r.borrower_id=$2 RETURNING n.id,n.read_at`,[pathId(req),req.user.id]));
+  });
+  api.get('/policy',async(req,res)=>res.json(await row(db,'SELECT loan_days,max_loans FROM policies WHERE id=1')));
+  api.put('/policy',librarian,async(req,res)=>{
+    const data=z.object({loan_days:z.number().int().min(1).max(90),max_loans:z.number().int().min(1).max(20)}).strict().parse(req.body);
+    const policy=await transaction(db,async client=>{
+      const current=await row(client,'SELECT loan_days,max_loans FROM policies WHERE id=1 FOR UPDATE');
+      if(current.loan_days===data.loan_days&&current.max_loans===data.max_loans)return current;
+      const updated=await row(client,'UPDATE policies SET loan_days=$1,max_loans=$2 WHERE id=1 RETURNING loan_days,max_loans',[data.loan_days,data.max_loans]);
+      await publishActivity(client,{audience:'borrower',kind:'policy',title:'Borrowing policy updated',
+        message:'New loans are due in '+updated.loan_days+' days. The active loan limit is '+updated.max_loans+'.',destination:'loans'});
+      return updated;
+    });
+    res.json(policy);
+  });
+  api.get('/reports/circulation',librarian,async(req,res)=>{
+    const report=await listCirculation(db,req.user,true);
+    if(req.query.format!=='csv') return res.json(report);
+    const keys=['id','borrower','title','status','issued_on','due_on','returned_on','overdue_days'];
+    res.attachment('libtrack-circulation.csv').type('text/csv').send(
+      [keys.join(','),...report.map(record=>keys.map(key=>csvCell(record[key])).join(','))].join('\r\n'));
+  });
+  api.get('/dashboard',async(req,res)=>{
+    const own=req.user.role==='borrower';
+    const params=own?[req.user.id]:[];
+    const condition=own?' WHERE r.borrower_id=$1':'';
+    const totals=await row(db,`SELECT count(*) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL)::int AS active,
+      count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today})::int AS overdue,
+      count(*) FILTER(WHERE r.status='pending')::int AS pending
+      FROM borrowing_requests r LEFT JOIN borrowing_transactions l ON l.request_id=r.id`+condition,params);
+    const inventory=await row(db,'SELECT count(*)::int AS titles,coalesce(sum(available),0)::int AS available FROM books WHERE NOT archived');
+    res.json({...totals,...inventory});
+  });
+  return api;
+}

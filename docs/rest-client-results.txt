@@ -1,0 +1,87 @@
+newman
+
+LibTrack local verification
+
+→ Anonymous catalog denied
+  GET http://127.0.0.1:43913/api/books [401 Unauthorized, 954B, 111ms]
+  √  HTTP 401
+
+→ Borrower login
+  POST http://127.0.0.1:43913/api/auth/login [200 OK, 1.3kB, 317ms]
+  √  HTTP 200
+  √  Borrower role
+
+→ Borrower cannot see archives
+  GET http://127.0.0.1:43913/api/books/archived [403 Forbidden, 969B, 19ms]
+  √  HTTP 403
+
+→ Librarian login
+  POST http://127.0.0.1:43913/api/auth/login [200 OK, 1.31kB, 88ms]
+  √  HTTP 200
+  √  Librarian role
+
+→ Invalid copy count
+  POST http://127.0.0.1:43913/api/books [400 Bad Request, 979B, 16ms]
+  √  HTTP 400
+
+→ Create catalog fixture
+  POST http://127.0.0.1:43913/api/books [201 Created, 1.09kB, 18ms]
+  √  HTTP 201
+
+→ Read catalog fixture
+  GET http://127.0.0.1:43913/api/books/21 [200 OK, 1.11kB, 13ms]
+  √  HTTP 200
+
+→ Archive catalog fixture
+  DELETE http://127.0.0.1:43913/api/books/21 [204 No Content, 852B, 29ms]
+  √  HTTP 204
+
+→ Archived fixture hidden
+  GET http://127.0.0.1:43913/api/books/21 [404 Not Found, 948B, 12ms]
+  √  HTTP 404
+
+→ Restore catalog fixture
+  PATCH http://127.0.0.1:43913/api/books/21/restore [200 OK, 1.09kB, 27ms]
+  √  HTTP 200
+  √  Restored original book
+
+→ Already active restoration conflict
+  PATCH http://127.0.0.1:43913/api/books/21/restore [409 Conflict, 973B, 21ms]
+  √  HTTP 409
+
+→ Scheduler rejects missing secret
+  POST http://127.0.0.1:43913/api/reminder-runs [401 Unauthorized, 964B, 8ms]
+  √  HTTP 401
+
+→ Scheduler authorization and response
+  POST http://127.0.0.1:43913/api/reminder-runs [200 OK, 938B, 18ms]
+  √  HTTP 200
+  √  Returns reminder counts
+
+→ Rearchive fixture after verification
+  DELETE http://127.0.0.1:43913/api/books/21 [204 No Content, 852B, 20ms]
+  √  HTTP 204
+
+→ End librarian session
+  POST http://127.0.0.1:43913/api/auth/logout [204 No Content, 946B, 14ms]
+  √  HTTP 204
+
+┌─────────────────────────┬───────────────────┬──────────────────┐
+│                         │          executed │           failed │
+├─────────────────────────┼───────────────────┼──────────────────┤
+│              iterations │                 1 │                0 │
+├─────────────────────────┼───────────────────┼──────────────────┤
+│                requests │                15 │                0 │
+├─────────────────────────┼───────────────────┼──────────────────┤
+│            test-scripts │                15 │                0 │
+├─────────────────────────┼───────────────────┼──────────────────┤
+│      prerequest-scripts │                 0 │                0 │
+├─────────────────────────┼───────────────────┼──────────────────┤
+│              assertions │                19 │                0 │
+├─────────────────────────┴───────────────────┴──────────────────┤
+│ total run duration: 1915ms                                     │
+├────────────────────────────────────────────────────────────────┤
+│ total data received: 1.05kB (approx)                           │
+├────────────────────────────────────────────────────────────────┤
+│ average response time: 48ms [min: 8ms, max: 317ms, s.d.: 77ms] │
+└────────────────────────────────────────────────────────────────┘

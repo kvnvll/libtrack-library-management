@@ -1,0 +1,6 @@
+Verified cancellation, timeout fallback, book edit/archive/restore, catalog filters, registration, approval, issuance, return, categories, notifications, borrower access, CSV, policy and profile. Checked architecture keyboard focus, contrast, themes and mobile layout.
+Verified live Open Library import and cover through LibTrack: 1984
+Expired-session browser recovery verified.
+Browser HTTP negative responses: {"401 /api/users/me":1,"401 /api/auth/login":1,"503 /api/external/books/9780000000002":1,"409 /api/auth/register":1,"409 /api/borrowing-requests":1,"401 /api/borrowing-requests":1}
+Browser uncaught exceptions: []
+Browser uncancelled network failures: []

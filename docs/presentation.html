@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LibTrack · ELEC3 defense</title>
+<style>
+:root{color-scheme:light;--paper:#fff;--bg:#eef2ec;--ink:#18332b;--mute:#4c6357;--line:#d2ddd4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:clamp(14px,1.6vw,22px)/1.4 system-ui,sans-serif}
+nav,section{max-width:1240px;margin:20px auto}nav{display:flex;justify-content:space-between;gap:15px;padding:0 16px}a{color:#165843}
+.slide{position:relative;background:var(--paper);min-height:620px;padding:clamp(20px,5vw,68px);border:1px solid var(--line);border-radius:14px}
+h1,h2{font:500 clamp(2rem,6vw,4.8rem)/1.04 Georgia,serif;letter-spacing:-.05em;margin:0 0 20px}h2{font-size:clamp(1.8rem,4vw,3.3rem)}p{max-width:68ch}
+.kicker{font-size:.74em;text-transform:uppercase;letter-spacing:.12em;font-weight:750;color:var(--mute)}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}figure{margin:0}img{display:block;width:100%;height:auto;border:1px solid var(--line)}figcaption{font-size:.72em;color:var(--mute);margin-top:8px}
+ol,ul{padding-left:1.35em}li{margin-bottom:.6em}table{border-collapse:collapse;text-align:left;font-size:.66em;width:100%}td,th{border-bottom:1px solid var(--line);padding:7px;vertical-align:top}th{color:var(--ink)}
+.controls{position:sticky;bottom:0;background:#edf4ee;padding:12px;border:1px solid var(--line)}button{border:1px solid #406354;background:white;color:var(--ink);padding:7px 14px;border-radius:7px;font:inherit;cursor:pointer}button:disabled{opacity:.45}
+@media(max-width:680px){.pair{grid-template-columns:1fr}.slide{margin:12px;min-height:0;overflow:auto}}
+@media print{body{background:white}.controls{display:none}.slide,.slide[hidden]{display:block;margin:0;border:0;border-radius:0;min-height:0;break-after:page}.slide:last-of-type{break-after:auto}}
+</style></head><body><main>
+<section class="slide"><div class="pair"><div><p class="kicker">Pangasinan State University · ELEC3 · CS-12</p><h1>LibTrack</h1><p>Library Borrowing and Overdue Notification System</p></div><figure><img src="screenshots/premium-dashboard-desktop.png" alt="Librarian circulation dashboard"><figcaption>Librarian circulation dashboard</figcaption></figure></div></section>
+<section class="slide"><h2>Circulation workflow</h2><p>Borrowers need to know which books are available and when they must return a copy. Librarians need one record of each request, issue and return.</p><ol><li>A borrower requests an available title.</li><li>A librarian reviews the request and issues an approved copy.</li><li>LibTrack sets a Manila due date and tracks reminders.</li><li>A return restores the available copy and preserves the loan history.</li></ol></section>
+<section class="slide"><h2>Architecture and live demo</h2><ul><li>Browser → Express REST API → PostgreSQL</li><li>Express → Open Library ISBN metadata and covers</li><li>Scheduler → persistent in-app reminders and optional Resend</li></ul><p>In the demo, register a borrower, find a title, request it, then switch roles to approve, issue and record a return. Show a duplicate-request error and edit and delete an unused category.</p><p>Planned hosting uses Render and Supabase. The public URL and live workflow verification are pending authorization.</p></section>
+<section class="slide"><h2>Dashboard comparison</h2><div class="pair"><figure><img src="screenshots/before-desktop.png" alt="Original desktop dashboard"><figcaption>Original desktop dashboard</figcaption></figure><figure><img src="screenshots/premium-dashboard-desktop.png" alt="Engineered desktop dashboard"><figcaption>Engineered desktop dashboard</figcaption></figure></div></section>
+<section class="slide"><h2>Phone comparison</h2><div class="pair"><figure><img src="screenshots/before-mobile.png" alt="Original dashboard at 390 × 844"><figcaption>Original dashboard at 390 × 844</figcaption></figure><figure><img src="screenshots/premium-dashboard-mobile.png" alt="Engineered dashboard at 390 × 844"><figcaption>Engineered dashboard at 390 × 844</figcaption></figure></div></section>
+<section class="slide"><h2>Borrowing comparison</h2><div class="pair"><figure><img src="screenshots/before-feature.png" alt="Original borrow form after checkout"><figcaption>Original borrow form after checkout</figcaption></figure><figure><img src="screenshots/premium-request-desktop.png" alt="Engineered request queue"><figcaption>Engineered request queue</figcaption></figure></div><p>The original permits a second checkout of the same title and removes a returned loan from its history. The engineered checks cover both behaviors.</p></section>
+<section class="slide"><h2>Implementation comparison</h2><table><thead><tr><th scope="col">Criterion</th><th scope="col">Original</th><th scope="col">Engineered</th></tr></thead><tbody><tr><th scope="row">Code structure</th><td>One HTML file and one circulation module</td><td>Separate UI, routes, services and SQL schema</td></tr><tr><th scope="row">Readability</th><td>Short functions and direct DOM updates</td><td>Named domain operations and database constraints</td></tr><tr><th scope="row">Validation</th><td>Name and available-copy checks</td><td>Role, request status, copy count, duplicate and loan-limit checks</td></tr><tr><th scope="row">Error handling</th><td>Inline checkout errors</td><td>Consistent JSON errors, status codes and UI feedback</td></tr><tr><th scope="row">Security</th><td>Shared in-memory page</td><td>Scrypt, cookie sessions, origin checks and role-scoped queries</td></tr><tr><th scope="row">Accessibility</th><td>Native controls and placeholder text</td><td>Visible labels, live feedback, keyboard focus and semantic tables</td></tr><tr><th scope="row">Responsiveness</th><td>Flexible desktop and phone layout</td><td>Responsive navigation, catalog and scrollable tables</td></tr><tr><th scope="row">Performance</th><td>In-memory operations</td><td>Indexed circulation queries and bounded lookup cache. Comparative timing was not measured.</td></tr><tr><th scope="row">Tests</th><td>Shared rules expose duplicate checkout and lost history</td><td>PostgreSQL-backed tests cover circulation rules, REST and mocked lookup</td></tr><tr><th scope="row">Documentation</th><td>Original runnable prototype</td><td>Setup, API contract, schema and deployment instructions</td></tr></tbody></table></section>
+<section class="slide"><h2>Test evidence</h2><figure><img src="screenshots/premium-test-results.png" alt="Captured local Node.js test results"><figcaption>Captured local Node.js test results</figcaption></figure><p>Run <code>npm test</code> during the defense. Open GitHub to show the group’s actual contributions and reviewed pull requests when available.</p></section>
+</main>
+<nav class="controls" aria-label="Presentation navigation"><button id="previous">Previous</button><span id="position" role="status"></span><button id="next">Next</button></nav>
+<script>
+const slides=Array.from(document.querySelectorAll('.slide'));
+let index=0;
+function show(position){
+  index=Math.max(0,Math.min(position,slides.length-1));
+  slides.forEach((slide,current)=>slide.hidden=current!==index);
+  document.querySelector('#position').textContent=(index+1)+' / '+slides.length;
+  document.querySelector('#previous').disabled=index===0;
+  document.querySelector('#next').disabled=index===slides.length-1;
+  window.scrollTo(0,0);
+}
+document.querySelector('#previous').onclick=()=>show(index-1);
+document.querySelector('#next').onclick=()=>show(index+1);
+document.addEventListener('keydown',event=>{
+  if(event.key==='ArrowRight')show(index+1);
+  if(event.key==='ArrowLeft')show(index-1);
+});
+show(0);
+</script></body></html>

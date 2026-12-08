@@ -1,0 +1,24 @@
+name: Loan reminders
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: libtrack-loan-reminders
+  cancel-in-progress: false
+jobs:
+  reminders:
+    if: vars.LIBTRACK_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LIBTRACK_URL: ${{ vars.LIBTRACK_URL }}
+      REMINDER_SECRET: ${{ secrets.REMINDER_SECRET }}
+    steps:
+      - name: Run reminder job
+        run: |
+          test -n "$REMINDER_SECRET"
+          curl --fail-with-body --max-time 150 --retry 2 --retry-all-errors --retry-max-time 240 \
+            -X POST -H "Authorization: Bearer $REMINDER_SECRET" \
+            "$LIBTRACK_URL/api/reminder-runs"

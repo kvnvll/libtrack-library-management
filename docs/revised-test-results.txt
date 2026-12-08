@@ -1,0 +1,76 @@
+TAP version 13
+# Subtest: HTTP validation, role checks, registration, access scope and repeatable seed
+ok 1 - HTTP validation, role checks, registration, access scope and repeatable seed
+  ---
+  duration_ms: 7210.5193
+  type: 'test'
+  ...
+# Subtest: lookup caches resolved requests and handles missing, rate-limited and rejected responses
+ok 2 - lookup caches resolved requests and handles missing, rate-limited and rejected responses
+  ---
+  duration_ms: 12.818
+  type: 'test'
+  ...
+# Subtest: engineered circulation and reminder boundaries
+ok 3 - engineered circulation and reminder boundaries
+  ---
+  duration_ms: 3128.7517
+  type: 'test'
+  ...
+# Subtest: email retries preserve idempotency and returned loans are skipped
+ok 4 - email retries preserve idempotency and returned loans are skipped
+  ---
+  duration_ms: 2143.2394
+  type: 'test'
+  ...
+# Subtest: baseline handles one checkout, availability and a return
+ok 5 - baseline handles one checkout, availability and a return
+  ---
+  duration_ms: 0.9607
+  type: 'test'
+  ...
+# Subtest: native PostgreSQL serializes competing issues and preserves inventory
+ok 6 - native PostgreSQL serializes competing issues and preserves inventory
+  ---
+  duration_ms: 830.4912
+  type: 'test'
+  ...
+# Subtest: catalog CRUD, duplicate ISBN ownership, role checks, history and archive restoration
+ok 7 - catalog CRUD, duplicate ISBN ownership, role checks, history and archive restoration
+  ---
+  duration_ms: 6166.7626
+  type: 'test'
+  ...
+# Subtest: profile, account disable, policy boundaries and scheduler recovery over HTTP
+ok 8 - profile, account disable, policy boundaries and scheduler recovery over HTTP
+  ---
+  duration_ms: 4116.7284
+  type: 'test'
+  ...
+# Subtest: competing approvals can be resolved without over-issuing or losing inventory
+ok 9 - competing approvals can be resolved without over-issuing or losing inventory
+  ---
+  duration_ms: 2399.616
+  type: 'test'
+  ...
+# Subtest: password and upstream boundaries contain bad input and failed responses
+ok 10 - password and upstream boundaries contain bad input and failed responses
+  ---
+  duration_ms: 281.6969
+  type: 'test'
+  ...
+# Subtest: legacy request constraint upgrades in place and schema reapplication preserves rows
+ok 11 - legacy request constraint upgrades in place and schema reapplication preserves rows
+  ---
+  duration_ms: 2473.3696
+  type: 'test'
+  ...
+1..11
+# tests 11
+# suites 0
+# pass 11
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 32264.8868

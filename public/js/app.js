@@ -1,0 +1,1002 @@
+import { themeLabel, toggleTheme } from './theme.js';
+
+const main=document.querySelector('#main');
+const nav=document.querySelector('#nav');
+const account=document.querySelector('#account');
+const feedback=document.querySelector('#feedback');
+const shell=document.querySelector('#shell');
+const sidebarToggle=document.querySelector('#sidebar-toggle');
+const inbox=element('button','',{type:'button',className:'inbox-link',hidden:true});
+const unreadBadge=element('span','',{className:'unread-count',hidden:true});
+const inboxPanel=element('section','',{id:'notification-menu',className:'notification-menu',hidden:true});
+const toastStack=element('div','',{className:'notification-toasts'});
+toastStack.setAttribute('aria-live','polite');
+document.body.append(toastStack);
+inbox.replaceChildren(element('span','🔔',{ariaHidden:'true'}),unreadBadge);
+inbox.setAttribute('aria-label','Notifications');
+inbox.setAttribute('aria-controls',inboxPanel.id);
+inbox.setAttribute('aria-expanded','false');
+document.querySelector('.workspace-label').append(inbox,inboxPanel);
+inbox.addEventListener('click',()=>{
+  if(!inboxPanel.hidden){closeInboxMenu();return;}
+  inboxPanel.hidden=false;
+  inbox.setAttribute('aria-expanded','true');
+  void renderInboxMenu();
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!inboxPanel.hidden){closeInboxMenu();inbox.focus();}
+});
+document.addEventListener('pointerdown',event=>{
+  if(!inbox.contains(event.target)&&!inboxPanel.contains(event.target))closeInboxMenu();
+});
+const compact=matchMedia('(max-width:760px)');
+function setSidebar(collapsed){
+  shell.classList.toggle('sidebar-collapsed',collapsed);
+  sidebarToggle.setAttribute('aria-expanded',String(!collapsed));
+  sidebarToggle.setAttribute('aria-label',collapsed?'Expand sidebar':'Collapse sidebar');
+}
+setSidebar(compact.matches);
+compact.addEventListener('change',event=>setSidebar(event.matches));
+sidebarToggle.addEventListener('click',()=>setSidebar(!shell.classList.contains('sidebar-collapsed')));
+let user;
+let pageVersion=0;
+let unreadVersion=0;
+let stream;
+let streamOwner;
+let inboxRevision;
+let legacyInbox=false;
+let reloadInbox;
+let menuVersion=0;
+const isStaff=()=>user?.role==='librarian';
+
+function element(tag, content='', props={}) {
+  const node=document.createElement(tag);
+  Object.assign(node,props);
+  for(const item of [content].flat(Infinity)) {
+    if(item!==null && item!==undefined) node.append(item instanceof Node?item:String(item));
+  }
+  return node;
+}
+function box(content,css='panel') {return element('section',content,{className:css});}
+function button(label,action,css='secondary') {
+  const node=element('button',label,{type:'button',className:css});
+  node.addEventListener('click',()=>void perform(node,action));
+  return node;
+}
+function notice(message,error=false) {
+  feedback.replaceChildren(element('p',message,{className:'notice'+(error?' error':'')}));
+}
+async function api(path,method='GET',data) {
+  const options={method};
+  if(method!=='GET' && method!=='DELETE'){
+    options.headers={'Content-Type':'application/json'};
+    options.body=JSON.stringify(data??{});
+  }
+  const response=await fetch('/api'+path,options);
+  if(response.status===204)return;
+  const result=await response.json();
+  if(!response.ok){
+    if(response.status===401 && user && path!=='/auth/login' && path!=='/auth/register'){
+      user=undefined;
+      pageVersion++;
+      authScreen();
+      notice('Your session ended. Sign in to continue.',true);
+    }
+    throw Object.assign(new Error(result.error??'Request failed.'),{status:response.status});
+  }
+  return result;
+}
+async function perform(control, action) {
+  const hadFocus=document.activeElement===control;
+  feedback.replaceChildren();
+  const inline=control.closest('form')?.querySelector('.form-error');
+  if(inline){inline.hidden=true;inline.textContent='';}
+  control.disabled=true;
+  control.setAttribute('aria-busy','true');
+  try {await action();} catch(error) {
+    if(inline){inline.textContent=error.message;inline.hidden=false;}
+    else notice(error.message,true);
+  } finally {
+    control.disabled=false;
+    control.removeAttribute('aria-busy');
+    if(hadFocus && control.isConnected && document.activeElement===document.body && !document.querySelector('dialog[open]')){
+      control.focus();
+    }
+  }
+}
+function field(label,name,value='',options={}) {
+  const input=element('input','',{name,value,required:true,...options});
+  return element('label',[label,input]);
+}
+function form(fields,label,action) {
+  const submit=element('button',label,{type:'submit'});
+  const node=element('form',[fields,element('div',submit,{className:'form-actions'})],{className:'grid'});
+  node.addEventListener('submit',event=>{
+    event.preventDefault();
+    const data=Object.fromEntries(new FormData(node));
+    void perform(submit,()=>action(data,node));
+  });
+  return node;
+}
+function table(columns, records) {
+  if(!records.length)return element('p','No records to display.',{className:'muted'});
+  const header=element('thead',element('tr',columns.map(([label])=>element('th',label,{scope:'col'}))));
+  const body=element('tbody',records.map(record=>element('tr',columns.map(([,value])=>element('td',value(record))))));
+  const wrapper=element('div',element('table',[header,body]),{className:'table-wrap',tabIndex:0});
+  wrapper.setAttribute('aria-label','Scrollable records');
+  return wrapper;
+}
+const actions=(...items)=>element('div',items,{className:'actions'});
+const pill=status=>element('span',status.replaceAll('_',' '),{className:'pill '+status});
+const intro=(title,description)=>element('div',[element('h1',title),element('p',description)],{className:'intro'});
+const dateFormat=new Intl.DateTimeFormat('en-PH',{day:'numeric',month:'short',year:'numeric',timeZone:'Asia/Manila'});
+const formatDate=value=>value?dateFormat.format(new Date(value)):'—';
+
+function filterSelect(label,options) {
+  const input=element('select',options.map(([value,name])=>element('option',name,{value})));
+  return {input,label:element('label',[label,input])};
+}
+
+function recordBrowser(records,options,renderRecords,empty) {
+  const filter=filterSelect('Status',options);
+  const sort=filterSelect('Order',[['newest','Newest first'],['oldest','Oldest first'],['title','Book title']]);
+  const search=field('Search records','record-search','',{type:'search',required:false,placeholder:'Book or borrower'});
+  const query=search.querySelector('input');
+  const summary=element('p','',{className:'muted'});
+  summary.setAttribute('role','status');
+  const results=element('div');
+  const pager=element('div','',{className:'pagination'});
+  const pageSize=15;
+  let page=0;
+  const update=()=>{
+    const term=query.value.trim().toLowerCase();
+    const shown=records.filter(record=>(!filter.input.value||record.status===filter.input.value)
+      && [record.title,record.borrower].some(value=>value?.toLowerCase().includes(term)));
+    if(sort.input.value==='oldest')shown.reverse();
+    if(sort.input.value==='title')shown.sort((a,b)=>a.title.localeCompare(b.title));
+    summary.textContent=shown.length+' of '+records.length+' records';
+    results.replaceChildren(shown.length?renderRecords(shown.slice(page*pageSize,(page+1)*pageSize)):element('p',empty,{className:'empty-state'}));
+    const pages=Math.ceil(shown.length/pageSize);
+    const jump=offset=>{
+      page+=offset;
+      update();
+      pager.querySelector('button:not(:disabled)')?.focus();
+    };
+    const previous=button('Previous',()=>jump(-1));
+    const next=button('Next',()=>jump(1));
+    previous.disabled=page===0;
+    next.disabled=page+1>=pages;
+    pager.replaceChildren(...(pages>1?[previous,element('span','Page '+(page+1)+' of '+pages),next]:[]));
+  };
+  const reset=()=>{page=0;update();};
+  filter.input.addEventListener('change',reset);
+  sort.input.addEventListener('change',reset);
+  query.addEventListener('input',reset);
+  update();
+  return box([element('div',[filter.label,sort.label,search,summary],{className:'record-tools'}),results,pager]);
+}
+const change=(path,method,data,message)=>async()=>{
+  await api(path,method,data);
+  await render();
+  notice(message);
+};
+function authScreen(register=false) {
+  shell.classList.add('signed-out');
+  main.removeAttribute('aria-busy');
+  nav.replaceChildren();
+  account.replaceChildren();
+  inbox.hidden=true;
+  unreadBadge.hidden=true;
+  closeInboxMenu();
+  stream?.close();
+  stream=undefined;
+  streamOwner=undefined;
+  inboxRevision=undefined;
+  legacyInbox=false;
+  toastStack.replaceChildren();
+  document.querySelector('#role').textContent='Library workspace';
+  const password=field('Password','password','',{type:'password',autocomplete:register?'new-password':'current-password',minLength:12,maxLength:128});
+  const passwordInput=password.querySelector('input');
+  const reveal=button('Show',()=>{
+    const visible=passwordInput.type==='password';
+    passwordInput.type=visible?'text':'password';
+    reveal.textContent=visible?'Hide':'Show';
+    reveal.setAttribute('aria-pressed',String(visible));
+  },'secondary reveal');
+  reveal.setAttribute('aria-label','Show password');
+  reveal.setAttribute('aria-pressed','false');
+  passwordInput.id='auth-password';
+  reveal.setAttribute('aria-controls',passwordInput.id);
+  const strength=element('small','Use at least 12 characters.',{id:'password-strength'});
+  if(register){
+    passwordInput.setAttribute('aria-describedby',strength.id);
+    passwordInput.addEventListener('input',()=>{
+      const value=passwordInput.value;
+      strength.textContent=value.length<12?'Use at least 12 characters.':value.length>=16||(/\d/.test(value)&&/[^\w\s]/.test(value))
+        ?'Password strength: strong.':'Password strength: fair. A longer passphrase is harder to guess.';
+    });
+  }
+  const error=element('p','',{className:'form-error',hidden:true});
+  error.setAttribute('role','alert');
+  const fields=[
+    register?field('Full name','name','',{maxLength:100,autocomplete:'name'}):null,
+    field('Email','email','',{type:'email',autocomplete:'email',maxLength:254}),
+    element('div',[password,reveal,register?strength:null],{className:'password-control'}),
+    error
+  ];
+  const auth=form(fields,register?'Create borrower account':'Sign in',async data=>{
+    user=await api(register?'/auth/register':'/auth/login','POST',data);
+    history.replaceState(null,'','#dashboard');
+    await render();
+  });
+  const brand=element('div',[element('span',element('i'),{className:'mark'}),'LibTrack'],{className:'auth-brand'});
+  const theme=button(themeLabel(),()=>{
+    toggleTheme();
+    theme.textContent=themeLabel();
+  },'auth-theme');
+  main.replaceChildren(element('div',[
+    element('div',[brand,element('div',[element('p','THE LIBRARY WORKSPACE',{className:'auth-kicker'}),
+      element('p','A place for every reader.',{className:'auth-photo-title'})],{className:'auth-caption'})],{className:'auth-photo'}),
+    element('section',[
+      element('div',[intro(register?'Create your account':'Welcome to LibTrack',register?'Join as a borrower to request books and keep track of your loans.':'Sign in to access your library workspace.'),auth,
+        actions(button(register?'Back to sign in':'Register as a borrower',()=>{
+          authScreen(!register);
+          main.querySelector('input').focus();
+        })),element('div',[element('a','Architecture',{href:'/architecture'}),element('a','Compare versions',{href:'/compare'}),theme],{className:'auth-links'})],{className:'auth-content'})
+    ],{className:'auth auth-form-panel'})
+  ],{className:'auth-layout'}));
+}
+function navigation(page) {
+  shell.classList.remove('signed-out');
+  const pages=[['dashboard','Overview','⌂'],['catalog','Catalog','▤'],['requests','Requests','⌕'],['loans','Loans','≡'],['notifications','Notifications','◉']];
+  if(isStaff())pages.push(['categories','Categories','▦'],['borrowers','Borrowers','♙'],['reports','Reports','↗'],['policy','Loan policy','⚙']);
+  pages.push(['profile','Profile','○']);
+  nav.replaceChildren(...pages.map(([id,label,icon])=>{
+    const link=element('a',[element('span',icon),label],{href:'#'+id});
+    link.firstChild.setAttribute('aria-hidden','true');
+    if(id===page)link.setAttribute('aria-current','page');
+    link.addEventListener('click',()=>{if(compact.matches)setSidebar(true);});
+    return link;
+  }));
+  document.querySelector('#role').textContent=isStaff()?'Librarian workspace':'Borrower workspace';
+  inbox.hidden=false;
+  if(page==='notifications')inbox.setAttribute('aria-current','page');
+  else inbox.removeAttribute('aria-current');
+  void refreshUnread();
+  account.replaceChildren(element('span',user.name),button('Sign out',async()=>{
+    await api('/auth/logout','POST');
+    user=undefined;
+    pageVersion++;
+    authScreen();
+  }));
+}
+
+async function refreshUnread(){
+  if(!user)return;
+  const version=++unreadVersion;
+  const ownerId=user.id;
+  try{
+    let items;
+    const state=await api('/notifications/state').catch(async error=>{
+      if(error.status!==404)throw error;
+      items=await legacyActivity();
+      return {count:items.filter(item=>!item.read_at).length,activity:items[0]?.id??0,reminder:0,total:items.length};
+    });
+    if(version!==unreadVersion||user?.id!==ownerId)return;
+    legacyInbox=Boolean(items);
+    await applyInboxState(state,items);
+    if(!legacyInbox)connectInbox();
+  }catch{
+    // The inbox remains available while its badge is temporarily unavailable.
+  }
+}
+
+function connectInbox(){
+  if(!user||!window.EventSource||streamOwner===user.id)return;
+  stream?.close();
+  streamOwner=user.id;
+  stream=new EventSource('/api/notifications/stream');
+  stream.addEventListener('inbox',event=>void applyInboxState(JSON.parse(event.data)).catch(()=>{}));
+  stream.addEventListener('session-ended',()=>{
+    stream?.close();
+    void api('/users/me').catch(()=>{});
+  });
+}
+
+async function legacyActivity(){
+  const activity=await api('/notifications/activity').catch(error=>{
+    if(error.status!==404)throw error;
+    return [];
+  });
+  return activity.map(item=>({...item,source:'activity'}));
+}
+
+async function applyInboxState(state,legacyItems){
+  const previous=inboxRevision;
+  inboxRevision=state;
+  unreadBadge.hidden=state.count===0;
+  unreadBadge.textContent=state.count>99?'99+':String(state.count);
+  inbox.setAttribute('aria-label',state.count?'Notifications, '+state.count+' unread':'Notifications');
+  if(previous&&['count','activity','reminder','total'].every(key=>state[key]===previous[key]))return;
+  if(!inboxPanel.hidden)void renderInboxMenu();
+  reloadInbox?.();
+  if(!previous||state.activity<=previous.activity&&state.reminder<=previous.reminder)return;
+  const owner=user?.id;
+  const [settings,items]=legacyItems?[{popups:true},legacyItems.filter(item=>!item.read_at)]:
+    await Promise.all([api('/notifications/preferences'),api('/notifications/inbox?status=unread&limit=10')]);
+  if(!settings.popups||user?.id!==owner)return;
+  const newest=items.filter(item=>item.id>previous[item.source]).slice(0,3).reverse();
+  for(const item of newest){
+    const key='libtrack-toast-'+owner+'-'+item.source;
+    const show=()=>{
+      if(user?.id!==owner)return;
+      try {
+        if(Number(localStorage.getItem(key))>=item.id)return;
+        localStorage.setItem(key,String(item.id));
+      }catch{}
+      showNotificationToast(item,settings.sound);
+    };
+    if(navigator.locks)await navigator.locks.request(key,show);
+    else show();
+  }
+}
+
+function closeInboxMenu(){
+  menuVersion++;
+  inboxPanel.hidden=true;
+  inbox.setAttribute('aria-expanded','false');
+}
+
+function notificationLink(item){
+  const bookId=item.destination==='catalog'&&item.entity_id;
+  const label=item.destination==='catalog'?(bookId?'View book':'View catalog'):item.destination==='requests'?'View requests':'View loans';
+  const link=element('a',label,{href:'#'+item.destination+(bookId?'?book='+bookId:''),className:'button secondary'});
+  link.addEventListener('click',closeInboxMenu);
+  return link;
+}
+
+const inboxPath=item=>'/notifications/inbox/'+item.source+'/'+item.id;
+const timestamp=new Intl.DateTimeFormat('en-PH',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Manila'});
+const categoryIcons={overdue:'!',loan_overdue:'!',due_soon:'◷',new_book:'▤',availability:'▦',announcement:'◉',approved:'✓',issued:'↗',returned:'↩',rejected:'×'};
+const iconFor=item=>element('span',categoryIcons[item.kind]??'•',{className:'notification-symbol',ariaHidden:'true'});
+
+function showNotificationToast(item,sound){
+  if(toastStack.children.length>=3)toastStack.firstElementChild.dismiss();
+  const severity=['overdue','loan_overdue','email_failure'].includes(item.kind)?'danger':
+    ['rejected','due_soon','cancelled','fulfillment_blocked','stock_unavailable'].includes(item.kind)?'warning':
+      ['approved','issued','returned'].includes(item.kind)?'success':'info';
+  const node=element('article',[iconFor(item),element('div',[element('h3',item.title),element('p',item.message),
+    element('small',timestamp.format(new Date(item.created_at))),notificationLink(item)])],{className:'notification-toast '+severity});
+  const important=severity==='danger';
+  const bar=element('span','',{className:'toast-progress',hidden:important});
+  let remaining=6500;
+  let started;
+  let timer;
+  let paused=false;
+  const dismiss=()=>{
+    clearTimeout(timer);
+    node.classList.add('dismissing');
+    node.removeAttribute('role');
+    setTimeout(()=>node.remove(),200);
+  };
+  node.dismiss=dismiss;
+  const pause=()=>{
+    if(important||paused)return;
+    paused=true;
+    clearTimeout(timer);
+    remaining-=performance.now()-started;
+    node.classList.add('paused');
+  };
+  const resume=()=>{
+    if(important||node.classList.contains('dismissing'))return;
+    paused=false;
+    started=performance.now();
+    node.classList.remove('paused');
+    timer=setTimeout(dismiss,Math.max(0,remaining));
+  };
+  const close=element('button','×',{type:'button',className:'toast-close'});
+  close.setAttribute('aria-label','Dismiss notification');
+  close.addEventListener('click',dismiss);
+  node.append(close,bar);
+  node.addEventListener('pointerenter',pause);
+  node.addEventListener('pointerleave',()=>{if(!node.contains(document.activeElement))resume();});
+  node.addEventListener('focusin',pause);
+  node.addEventListener('focusout',event=>{
+    if(!node.contains(event.relatedTarget)&&!node.matches(':hover'))resume();
+  });
+  toastStack.append(node);
+  resume();
+  if(sound&&window.AudioContext){
+    try{
+      const audio=new AudioContext();
+      const tone=audio.createOscillator();
+      const gain=audio.createGain();
+      gain.gain.value=0.025;
+      tone.frequency.value=620;
+      tone.connect(gain).connect(audio.destination);
+      tone.onended=()=>void audio.close().catch(()=>{});
+      tone.start();
+      tone.stop(audio.currentTime+0.12);
+      if(audio.state==='suspended')void audio.close().catch(()=>{});
+    }catch{}
+  }
+}
+
+async function renderInboxMenu(){
+  const version=++menuVersion;
+  const heading=element('h2','Notifications');
+  const all=element('a','View all notifications',{href:'#notifications'});
+  all.addEventListener('click',closeInboxMenu);
+  if(!inboxPanel.childNodes.length)inboxPanel.append(heading,element('p','Loading…'),all);
+  try{
+    const items=legacyInbox?(await legacyActivity()).slice(0,5):
+      await api('/notifications/inbox?limit=5').catch(async error=>{
+        if(error.status!==404)throw error;
+        return (await legacyActivity()).slice(0,5);
+      });
+    if(version!==menuVersion||inboxPanel.hidden)return;
+    inboxPanel.replaceChildren(heading,items.length?element('ul',items.map(item=>element('li',[
+      iconFor(item),element('div',[element('strong',item.title),element('small',timestamp.format(new Date(item.created_at))),
+        notificationLink(item),item.read_at?element('small','Read'):button('Mark read',async()=>{
+          if(legacyInbox)await api('/notifications/activity/'+item.id,'PATCH',{read:true});
+          else await api(inboxPath(item),'PATCH',{action:'read'});
+          await refreshUnread();
+          await renderInboxMenu();
+        })])
+    ],{className:item.read_at?'':'unread'}))):element('p','No notifications yet.'),actions(all,button('Mark all as read',markAll)));
+  }catch(error){
+    if(version===menuVersion&&!inboxPanel.hidden)inboxPanel.replaceChildren(heading,
+      element('p',error.status===404?'Open the notification page to see available reminders.':'Notifications could not load.'),all);
+  }
+}
+
+async function markAll(){
+  if(legacyInbox){
+    const items=await legacyActivity();
+    await Promise.all(items.filter(item=>!item.read_at).map(item=>api('/notifications/activity/'+item.id,'PATCH',{read:true})));
+  }else await api('/notifications/read-all','POST');
+  await refreshUnread();
+}
+async function dashboard() {
+  const [stats,loans,books]=await Promise.all([api('/dashboard'),api('/borrowing-transactions'),api('/books')]);
+  const active=loans.filter(loan=>loan.status!=='returned').sort((a,b)=>a.due_on.localeCompare(b.due_on));
+  const staff=isStaff();
+  const returned=loans.filter(loan=>loan.returned_on).length;
+  const recentBooks=[...books].sort((a,b)=>b.id-a.id).slice(0,4);
+  const recentIds=new Set(recentBooks.map(book=>book.id));
+  const featured=books.filter(book=>book.available>0&&!recentIds.has(book.id))
+    .sort((a,b)=>Number(Boolean(b.cover_id))-Number(Boolean(a.cover_id))||b.available-a.available).slice(0,4);
+  const metrics=[
+    ...(staff?[['Catalog titles',stats.titles,'catalog','▤'],['Available copies',stats.available,'catalog','▦']]:[]),
+    ['Active loans',stats.active,'loans','≡'],
+    ['Pending requests',stats.pending,'requests','◷'],
+    ['Returned books',returned,'loans','↩'],
+    ['Overdue loans',stats.overdue,'loans','!']
+  ];
+  const primary=element('a',staff?'Review requests':'Browse catalog',{href:staff?'#requests':'#catalog',className:'button'});
+  const secondary=element('a',staff?'Manage catalog':'View reminders',{href:staff?'#catalog':'#notifications',className:'button hero-secondary'});
+  const upcoming=active.find(loan=>loan.status!=='overdue');
+  return [
+    box([element('div',[element('p',formatDate(new Date()),{className:'dashboard-date'}),
+      element('h1',staff?'Circulation overview':'Welcome, '+user.name.split(' ')[0]),
+      element('p',staff?'Review requests, manage your collection, and keep track of books due back.':'Find your next book and keep track of your loans, requests, and due dates.'),
+      actions(primary,secondary)]),element('div',[
+        element('strong',stats.overdue||(!staff&&upcoming?formatDate(upcoming.due_on):'0')),
+        element('span',staff?'Overdue across the library':stats.overdue?'Your overdue loans':upcoming?'Next due date':'Your overdue loans'),
+        element('a',staff?'Open loan records':'View borrowing history',{href:'#loans'})
+      ],{className:'hero-summary'})],'dashboard-hero'),
+    element('section',metrics.map(([label,value,path,icon])=>element('a',[
+      element('span',[element('i',icon,{ariaHidden:'true'}),label],{className:'metric-label'}),counter(value),
+      element('small','View records →')
+    ],{href:'#'+path,className:'metric'})),{className:'metrics'}),
+    staff?element('div',[weeklyActivity(loans),rankedBooks(loans)],{className:'dashboard-grid'}):null,
+    box([element('div',[element('div',[element('h2',staff?'Overdue and upcoming':'Your borrowed books'),element('p','Earliest due dates first.',{className:'muted'})]),
+      element('a',staff?'View all loans →':'Borrowing history →',{href:'#loans'})],{className:'panel-heading'}),
+      active.length?(staff?loanTable(active.slice(0,5)):element('div',active.slice(0,6).map(loan=>element('article',[
+        coverFor(loan),element('div',[element('h3',loan.title),element('p',loan.author??''),element('small','Due '+formatDate(loan.due_on))]),pill(loan.status)
+      ],{className:'dashboard-book'})),{className:'dashboard-shelf'})):element('p','No books are currently on loan.',{className:'empty-state'})]),
+    staff?recentActivity(loans):null,
+    dashboardShelf('Recently added',recentBooks),
+    !staff&&featured.length?dashboardShelf('Featured books available now',featured):null
+  ];
+}
+
+function dashboardShelf(title,books){
+  return box([element('div',[element('h2',title),element('a','Browse catalog →',{href:'#catalog'})],{className:'panel-heading'}),
+    books.length?element('div',books.map(book=>element('article',[coverFor(book),element('div',[
+      element('h3',book.title),element('p',book.author),element('small',book.available+' available')
+    ])],{className:'dashboard-book'})),{className:'dashboard-shelf'}):element('p','The catalog is empty.',{className:'empty-state'})]);
+}
+
+function coverFor(book) {
+  const initials=book.title.split(/\s+/).slice(0,2).map(word=>word[0]).join('').toUpperCase();
+  const fallback=element('span',initials,{className:'cover-initials'});
+  const cover=element('div',fallback,{className:'cover',ariaHidden:'true'});
+  if(book.cover_id){
+    const image=element('img','',{alt:'',loading:'lazy',decoding:'async',width:120,height:180});
+    image.addEventListener('load',()=>{fallback.hidden=true;image.classList.add('loaded');},{once:true});
+    image.addEventListener('error',()=>image.remove(),{once:true});
+    image.classList.add('cover-image');
+    image.src='/api/external/covers/'+book.cover_id;
+    cover.append(image);
+  }
+  return cover;
+}
+
+function counter(value) {
+  const node=element('strong',value);
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches||value===0)return node;
+  node.setAttribute('aria-label',String(value));
+  const start=performance.now();
+  function frame(now){
+    if(!node.isConnected)return;
+    const portion=Math.min(1,(now-start)/300);
+    node.textContent=Math.round(value*(1-(1-portion)**3));
+    if(portion<1)requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  return node;
+}
+
+function weeklyActivity(loans) {
+  const localDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  const weekday=new Intl.DateTimeFormat('en',{weekday:'short',timeZone:'UTC'});
+  const today=Date.parse(localDay+'T00:00:00Z');
+  const buckets=Array.from({length:7},(_,index)=>{
+    const date=new Date(today-(6-index)*86400000);
+    const key=date.toISOString().slice(0,10);
+    return {label:weekday.format(date),key,issued:loans.filter(loan=>loan.issued_on===key).length,returned:loans.filter(loan=>loan.returned_on===key).length};
+  });
+  const peak=Math.max(1,...buckets.flatMap(day=>[day.issued,day.returned]));
+  const bars=element('div',buckets.map(day=>element('div',[
+    element('div',[
+      element('span','',{className:'chart-bar issued level-'+Math.ceil(day.issued/peak*10)}),
+      element('span','',{className:'chart-bar returned level-'+Math.ceil(day.returned/peak*10)})
+    ],{className:'chart-day-bars'}),
+    element('small',day.label)
+  ],{className:'chart-day',title:day.key+' · '+day.issued+' issued · '+day.returned+' returned'})),{className:'activity-chart',ariaHidden:'true'});
+  const totals=buckets.reduce((sum,day)=>({issued:sum.issued+day.issued,returned:sum.returned+day.returned}),{issued:0,returned:0});
+  return box([element('div',[element('h2','Circulation activity'),element('small','Last 7 days · '+totals.issued+' issued · '+totals.returned+' returned')],{className:'chart-heading'}),
+    bars,element('div',[element('span','Issued',{className:'chart-key issued'}),element('span','Returned',{className:'chart-key returned'})],{className:'chart-legend'}),
+    element('details',[element('summary','View daily totals'),table([['Date',day=>formatDate(day.key)],['Issued',day=>day.issued],['Returned',day=>day.returned]],buckets)],{className:'chart-data'})]);
+}
+
+function rankedBooks(loans) {
+  const counts=new Map();
+  for(const loan of loans){
+    const key=loan.book_id??loan.title;
+    const entry=counts.get(key)??{title:loan.title,author:loan.author,count:0};
+    entry.count++;
+    counts.set(key,entry);
+  }
+  const ranked=[...counts.values()].sort((a,b)=>b.count-a.count||a.title.localeCompare(b.title)).slice(0,5);
+  return box([element('h2','Most borrowed'),element('small','All recorded issuances'),
+    ranked.length?element('ol',ranked.map(book=>element('li',[
+      element('div',[element('strong',book.title),element('small',book.author??'')]),
+      element('span',book.count+' '+(book.count===1?'loan':'loans'),{className:'pill'})
+    ])),{className:'rank-list'}):element('p','No books have been issued.',{className:'empty-state'})]);
+}
+
+function recentActivity(loans) {
+  const events=loans.flatMap(loan=>[
+    {date:loan.issued_on,title:loan.title,borrower:loan.borrower,status:'issued',id:loan.id},
+    ...(loan.returned_on?[{date:loan.returned_on,title:loan.title,borrower:loan.borrower,status:'returned',id:loan.id}]:[])
+  ]).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id).slice(0,6);
+  return box([element('h2','Recent borrowing activity'),
+    table([['Book',entry=>entry.title],['Borrower',entry=>entry.borrower],['Activity',entry=>pill(entry.status)],['Date',entry=>formatDate(entry.date)]],events)]);
+}
+
+let dialogCount=0;
+function openDialog(title,content){
+  const heading=element('h2',title,{id:'dialog-title-'+ ++dialogCount});
+  const dialog=element('dialog',[heading,content],{className:'library-dialog'});
+  dialog.setAttribute('aria-labelledby',heading.id);
+  dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});
+  dialog.addEventListener('close',async()=>{
+    await Promise.allSettled(dialog.getAnimations().map(animation=>animation.finished));
+    dialog.remove();
+  },{once:true});
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+function confirmAction(title,message,label='Confirm'){
+  return new Promise(resolve=>{
+    const controls=element('div','',{className:'actions'});
+    const dialog=openDialog(title,[element('p',message),controls]);
+    const cancel=button('Cancel',()=>dialog.close());
+    controls.append(cancel,button(label,()=>dialog.close('confirm'),''));
+    dialog.addEventListener('close',()=>resolve(dialog.returnValue==='confirm'),{once:true});
+    cancel.focus();
+  });
+}
+
+function bookDetails(book,request,trigger){
+  const close=button('Close',()=>dialog.close());
+  const dialog=openDialog(book.title,[
+    element('div',[coverFor(book),element('dl',[
+      ['Author',book.author],['Category',book.category],['Publication',book.publisher||'Unlisted'],
+      ['ISBN',book.isbn||'Unlisted'],['Availability',book.available+' of '+book.total+' copies']
+    ].flatMap(([label,value])=>[element('dt',label),element('dd',value)]))],{className:'book-detail'}),
+    actions(close,request&&book.available?button('Request book',async()=>{
+      dialog.close();
+      await request();
+    },''):null)
+  ]);
+  dialog.addEventListener('close',()=>{if(trigger.isConnected)trigger.focus();},{once:true});
+  close.focus();
+}
+function editor(categories,record) {
+  const {id,title='',author='',isbn='',publisher='',cover_id='',total=1,category_id}=record??{};
+  const select=element('select',categories.map(category=>element('option',category.name,{value:category.id,selected:category.id===category_id})),{name:'category_id',required:true});
+  const edit=form([field('Title','title',title,{maxLength:200}),field('Author','author',author,{maxLength:200}),
+    field('ISBN','isbn',isbn??'',{required:false,maxLength:24}),field('Publication','publisher',publisher,{required:false,maxLength:200}),
+    element('label',['Category',select]),field('Total copies','total',total,{type:'number',min:1,max:1000}),
+    field('Open Library cover ID','cover_id',cover_id??'',{type:'number',min:1,required:false})],
+    id?'Save changes':'Add book',async data=>{
+      await api('/books'+(id?'/'+id:''),id?'PUT':'POST',{...data,category_id:Number(data.category_id),total:Number(data.total),isbn:data.isbn||null,cover_id:Number(data.cover_id)||null});
+      await render();
+      notice(id?'Book updated.':'Book added.');
+    });
+  const lookup=button('Look up ISBN',async()=>{
+    const value=edit.elements.isbn.value.trim();
+    if(!value)throw new Error('Enter an ISBN first.');
+    notice('Looking up ISBN…');
+    const data=await api('/external/books/'+encodeURIComponent(value));
+    for(const [key,value] of Object.entries(data)) if(edit.elements[key] && value)edit.elements[key].value=value;
+    notice('Metadata loaded. Review the fields and save.');
+  });
+  return box([element('h2',id?'Edit book':'Add a book'),edit,element('p','Enter the details manually or fill them from an ISBN.'),
+    actions(lookup,button('Cancel',()=>render()))]);
+}
+async function catalog() {
+  const [books,categories,archived]=await Promise.all([api('/books'),api('/categories'),isStaff()?api('/books/archived'):[]]);
+  const cards=element('div','',{className:'cards'});
+  const editorSlot=element('div');
+  const search=field('Search catalog','q','',{type:'search',required:false,maxLength:100,placeholder:'Title, author or ISBN'});
+  const category=filterSelect('Category',[['','All categories'],...categories.map(item=>[item.id,item.name])]);
+  const availability=filterSelect('Availability',[['','All books'],['available','Available now'],['unavailable','Checked out']]);
+  const sort=filterSelect('Sort by',[['title','Title'],['recent','Recently added'],['available','Most available']]);
+  const summary=element('p','',{className:'muted'});
+  const pagination=element('div','',{className:'pagination'});
+  let page=0;
+  const pageSize=12;
+  summary.setAttribute('role','status');
+  const display=results=>cards.replaceChildren(...(results.length?results.map(book=>{
+    const request=isStaff()?null:async()=>{
+      if(await confirmAction('Request this book?','Submit a request for '+book.title+'?','Submit request')){
+        await change('/borrowing-requests','POST',{book_id:book.id},'Borrowing request submitted.')();
+      }
+    };
+    const commands=isStaff()?actions(button('Edit',()=>{
+      editorSlot.replaceChildren(editor(categories,book));editorSlot.querySelector('input').focus();
+    }),button('Archive',async()=>{
+      if(await confirmAction('Archive book?','Archive '+book.title+' and keep its borrowing history?','Archive'))await change('/books/'+book.id,'DELETE',undefined,'Book archived.')();
+    },'secondary danger')):button('Request book',request,'');
+    if(!isStaff()&&!book.available){
+      commands.disabled=true;
+      commands.textContent='Unavailable';
+    }
+    const trigger=button(book.title,()=>bookDetails(book,request,trigger),'book-title');
+    const title=element('h2',trigger);
+    return element('article',[coverFor(book),element('div',[pill(book.category),title,element('p',book.author),
+      element('small',[book.publisher,book.isbn?'ISBN '+book.isbn:''].filter(Boolean).join(' · ')),element('p',book.available+' of '+book.total+' copies available'),commands],{className:'details'})],{className:'book'});
+  }):[element('p','No books match these filters. Try a different search or clear the filters.',{className:'empty-state'})]));
+  const query=search.querySelector('input');
+  const [,parameters]=location.hash.split('?');
+  const linkedId=Number(new URLSearchParams(parameters).get('book'));
+  const linkedBook=books.find(book=>book.id===linkedId);
+  if(linkedBook)query.value=linkedBook.isbn||linkedBook.title;
+  const update=()=>{
+    const term=query.value.trim().toLowerCase();
+    const results=books.filter(book=>{
+      const match=[book.title,book.author,book.isbn??''].some(value=>value.toLowerCase().includes(term));
+      return match && (!category.input.value||String(book.category_id)===category.input.value)
+        && (!availability.input.value||(availability.input.value==='available')===Boolean(book.available));
+    });
+    if(sort.input.value==='recent')results.sort((a,b)=>b.id-a.id);
+    if(sort.input.value==='available')results.sort((a,b)=>b.available-a.available);
+    const pages=Math.ceil(results.length/pageSize);
+    summary.textContent=results.length+' of '+books.length+' titles';
+    display(results.slice(page*pageSize,(page+1)*pageSize));
+    const move=increment=>{
+      page+=increment;
+      update();
+      pagination.querySelector(page===0?'button:last-child':'button:first-child')?.focus();
+    };
+    const previous=button('Previous',()=>move(-1));
+    const next=button('Next',()=>move(1));
+    previous.disabled=page===0;
+    next.disabled=page+1>=pages;
+    pagination.replaceChildren(...(pages>1?[previous,element('span','Page '+(page+1)+' of '+pages),next]:[]));
+  };
+  const reset=()=>{page=0;update();};
+  query.addEventListener('input',reset);
+  for(const filter of [category,availability,sort])filter.input.addEventListener('change',reset);
+  update();
+  const add=isStaff()?button('Add book',()=>{
+      if(!categories.length)throw new Error('Create a category first.');
+      editorSlot.replaceChildren(editor(categories));editorSlot.querySelector('input').focus();
+    },''):null;
+  const clear=button('Clear filters',()=>{
+    query.value='';
+    category.input.value='';
+    availability.input.value='';
+    sort.input.value='title';
+    reset();
+    query.focus();
+  });
+  const archive=isStaff()?element('details',[
+    element('summary','Archived books ('+archived.length+')'),
+    archived.length?table([
+      ['Title',book=>book.title],['Author',book=>book.author],['ISBN',book=>book.isbn??'—'],
+      ['Action',book=>button('Restore',change('/books/'+book.id+'/restore','PATCH',{},'Book restored.'))]
+    ],archived):element('p','No books are archived.',{className:'empty-state'})
+  ],{className:'panel'}):null;
+  return [intro('Book catalog','Search by title, author or ISBN, then narrow your results by category or availability.'),
+    box([element('div',[search,category.label,availability.label,sort.label],{className:'catalog-tools'}),
+      element('div',[summary,actions(clear,add)],{className:'panel-heading catalog-summary'})]),editorSlot,archive,cards,pagination];
+}
+async function requests() {
+  const records=await api('/borrowing-requests');
+  const columns=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Requested',r=>formatDate(r.created_at)],['Status',r=>pill(r.status)]];
+  if(isStaff())columns.push(['Actions',r=>{
+    if(r.status==='pending')return actions(
+      button('Approve',change('/borrowing-requests/'+r.id,'PATCH',{status:'approved'},'Request approved.')),
+      button('Reject',()=>{
+        const reason=field('Reason (optional)','reason','',{maxLength:400,required:false});
+        const dialog=openDialog('Reject borrowing request',form([reason],'Reject request',async data=>{
+          await api('/borrowing-requests/'+r.id,'PATCH',{status:'rejected',reason:data.reason});
+          dialog.close();
+          await render();
+          notice('Request rejected.');
+        }));
+      }));
+    if(r.status==='approved')return actions(
+      button('Issue',change('/borrowing-transactions','POST',{request_id:r.id},'Book issued.')),
+      button('Cancel request',async()=>{
+        if(await confirmAction('Cancel approved request?','Close the request for '+r.title+'?','Cancel request')){
+          await change('/borrowing-requests/'+r.id,'PATCH',{status:'cancelled'},'Request cancelled.')();
+        }
+      },'secondary danger')
+    );
+    return '—';
+  }]);
+  else columns.push(['Actions',r=>['pending','approved'].includes(r.status)?button('Cancel request',async()=>{
+    if(await confirmAction('Cancel your request?','Cancel your request for '+r.title+'?','Cancel request')){
+      await change('/borrowing-requests/'+r.id+'/cancel','POST',{},'Request cancelled.')();
+    }
+  }):'—']);
+  return [intro('Borrowing requests',isStaff()?'Review incoming requests and issue approved copies.':'Follow your requests from submission to issuance.'),
+    recordBrowser(records,[['','All requests'],['pending','Pending review'],['approved','Ready to issue'],['issued','Issued'],['rejected','Rejected'],['cancelled','Cancelled']],
+      shown=>table(columns,shown),'No borrowing requests match this status.')];
+}
+function loanTable(records,staffActions=false) {
+  const cols=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Issued',r=>formatDate(r.issued_on)],['Due',r=>formatDate(r.due_on)],
+    ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days]];
+  if(staffActions)cols.push(['Actions',r=>r.returned_on?'—':button('Record return',async()=>{
+    if(await confirmAction('Record return?','Confirm the return of '+r.title+'.','Record return'))await change('/returns','POST',{transaction_id:r.id},'Return recorded.')();
+  })]);
+  return table(cols,records);
+}
+async function loans() {
+  const records=await api('/borrowing-transactions');
+  return [intro('Loans and returns','Due dates and overdue days use Asia/Manila calendar dates.'),
+    recordBrowser(records,[['','All loans'],['borrowed','On loan'],['overdue','Overdue'],['returned','Returned']],
+      shown=>loanTable(shown,isStaff()),'No loans match this status.')];
+}
+async function notifications() {
+  let preferences;
+  try{preferences=await api('/notifications/preferences');}
+  catch(error){
+    if(error.status!==404)throw error;
+    return legacyNotifications();
+  }
+  const status=filterSelect('Status',[['all','All'],['unread','Unread'],['read','Read'],['archived','Archived']]);
+  const category=filterSelect('Category',[['','All categories'],['approved','Approvals'],['rejected','Rejections'],['submitted','Request confirmations'],
+    ['new_request','New requests'],['cancelled','Cancellations'],['student_cancelled','Student cancellations'],['issued','Book issued'],
+    ['returned','Returns'],['new_book','New books'],['availability','Availability'],['due_soon','Due soon'],['overdue','Overdue'],
+    ['loan_overdue','Overdue monitoring'],['registration','New students'],['announcement','Announcements'],['policy','Policy'],['account','Account'],
+    ['stock_low','Low stock'],['stock_unavailable','Unavailable stock'],['fulfillment_blocked','Blocked requests'],['email_failure','Email failures']]);
+  const search=field('Search notifications','search','',{type:'search',required:false,maxLength:100});
+  const results=element('div',element('p','Loading notifications…'));
+  const more=element('button','Load more',{type:'button',className:'secondary',hidden:true});
+  let limit=20;
+  let version=0;
+  async function load(reset=false){
+    if(reset)limit=20;
+    const current=++version;
+    const query=new URLSearchParams({status:status.input.value,category:category.input.value,search:search.querySelector('input').value});
+    try{
+      // The endpoint caps individual pages. Loading additional pages retains the existing filter and ordering.
+      const pages=await Promise.all(Array.from({length:limit/20},(_,index)=>api('/notifications/inbox?'+query+'&offset='+index*20)));
+      if(current!==version)return;
+      const entries=pages.flat();
+      more.hidden=pages.at(-1).length<20;
+      results.replaceChildren(entries.length?element('ul',entries.map(item=>element('li',[
+        iconFor(item),element('div',[element('h3',item.title),element('p',item.message),
+          element('small',timestamp.format(new Date(item.created_at))),item.cover_id?coverFor({title:item.title,cover_id:item.cover_id}):null]),
+        actions(notificationLink(item),item.read_at?element('small','Read'):button('Mark read',async()=>{
+          await api(inboxPath(item),'PATCH',{action:'read'});await refreshUnread();await load();
+        }),item.archived?null:button('Archive',async()=>{
+          await api(inboxPath(item),'PATCH',{action:'archive'});await refreshUnread();await load();
+        }))
+      ],{className:'activity-card'+(item.read_at?'':' unread')})),{className:'activity-inbox'}):
+        element('p','No notifications match your filters.',{className:'empty-state'}));
+    }catch(error){
+      if(current!==version)return;
+      more.hidden=true;
+      results.replaceChildren(element('p',error.message,{className:'notice error'}),button('Retry',()=>load()));
+    }
+  }
+  const panel=box([actions(status.label,category.label,search,button('Mark all as read',async()=>{await markAll();await load();})),results,more]);
+  reloadInbox=()=>{if(panel.isConnected)void load();};
+  status.input.addEventListener('change',()=>void load(true));
+  category.input.addEventListener('change',()=>void load(true));
+  let debounce;
+  search.querySelector('input').addEventListener('input',()=>{
+    clearTimeout(debounce);
+    debounce=setTimeout(()=>void load(true),180);
+  });
+  more.addEventListener('click',()=>{limit+=20;void load();});
+  void load();
+  return [intro('Notifications','Manage borrowing updates, books, reminders and announcements.'),panel,preferencePanel(preferences),
+    isStaff()?await announcementPanel():null,isStaff()?await reminderMonitor():null];
+}
+
+function preferencePanel(settings){
+  const labels={popups:'Pop-up notifications',new_books:'New books',availability:'Book availability',announcements:'Library announcements',sound:'Notification sound',email:'Email reminders when configured'};
+  return element('details',[element('summary','Notification preferences'),form(Object.entries(labels).map(([key,label])=>
+    element('label',[element('input','',{type:'checkbox',name:key,checked:settings[key]}),label],{className:'preference-option'})),
+  'Save preferences',async data=>{
+    const settings=Object.fromEntries(Object.keys(labels).map(key=>[key,Object.hasOwn(data,key)]));
+    await api('/notifications/preferences','PUT',settings);
+    await refreshUnread();
+    reloadInbox?.();
+    notice('Notification preferences saved.');
+  })],{className:'panel'});
+}
+
+async function announcementPanel(){
+  const entries=await api('/announcements');
+  const audience=filterSelect('Audience',[['borrower','All students'],['librarian','All librarians'],['all','All users']]);
+  audience.input.name='audience';
+  const message=element('label',['Message',element('textarea','',{name:'message',maxLength:1200,required:true,rows:4})]);
+  const labels={borrower:'All students',librarian:'All librarians',all:'All users'};
+  const publish=form([field('Title','title','',{maxLength:120}),message,audience.label],'Preview announcement',async(data,node)=>{
+    const preview=element('div',[element('p',labels[data.audience]),element('p',data.message)],{className:'announcement-preview'});
+    const dialog=openDialog(data.title,[preview,actions(button('Back to edit',()=>dialog.close()),button('Publish announcement',async()=>{
+      await api('/announcements','POST',data);
+      dialog.close();
+      node.reset();
+      await render();
+      notice('Announcement published.');
+    },''))]);
+  });
+  const history=element('div');
+  let page=0;
+  const draw=records=>{
+    const move=async direction=>{
+      const target=page+direction;
+      const records=await api('/announcements?offset='+target*20);
+      page=target;
+      draw(records);
+    };
+    const previous=button('Previous',()=>move(-1));
+    previous.disabled=page===0;
+    const next=button('Next',()=>move(1));
+    next.disabled=records.length<20;
+    history.replaceChildren(table([['Title',item=>item.title],['Audience',item=>labels[item.audience]],['Published',item=>formatDate(item.created_at)],
+      ['Status',item=>item.archived_at?'Archived':button('Archive announcement',change('/announcements/'+item.id,'PATCH',{archived:true},'Announcement archived.'))]],records),actions(previous,next));
+  };
+  draw(entries);
+  return element('details',[element('summary','Manage library announcements'),publish,element('h2','Announcement history'),history],{className:'panel'});
+}
+
+async function reminderMonitor(){
+  const records=await api('/notifications');
+  return element('details',[element('summary','Reminder delivery status'),button('Generate reminders',async()=>{
+    const result=await api('/notifications/runs','POST');
+    await render();
+    notice(result.created+' reminders created.');
+  }),table([['Book',r=>r.title],['Reminder',r=>pill(r.kind)],['Due',r=>r.due_on],['Email',r=>pill(r.email_status)]],records)],{className:'panel'});
+}
+
+async function legacyNotifications() {
+  const [reminders,activity]=await Promise.all([
+    api('/notifications'),
+    api('/notifications/activity').catch(error=>{
+      if(error.status!==404)throw error;
+      return null;
+    })
+  ]);
+  const columns=[['Book',r=>r.title],['Reminder',r=>pill(r.kind)],['Due',r=>r.due_on],['Email',r=>pill(r.email_status)]];
+  if(!isStaff())columns.push(['Read status',r=>r.read_at?'Read':button('Mark read',change('/notifications/'+r.id,'PATCH',{read:true},'Notification marked read.'))]);
+  const liveInbox=element('a','Open the updated local preview',{href:'http://localhost:3002/#notifications'});
+  const localPreview=['localhost','127.0.0.1'].includes(location.hostname);
+  return [intro('Notifications',activity?'Activity and due-date reminders from this preview. Refresh this page for new activity.':'This preview only supports due-date reminders.'),
+    localPreview?element('p',liveInbox):null,
+    activity?box([element('h2','Recent activity'),activity.length?table([
+      ['Notification',item=>item.title],['Details',item=>item.message],
+      ['Received',item=>timestamp.format(new Date(item.created_at))],
+      ['Status',item=>item.read_at?'Read':button('Mark read',change('/notifications/activity/'+item.id,'PATCH',{read:true},'Notification marked read.'))]
+    ],activity):element('p','No activity notifications yet.')]):null,
+    box(table(columns,reminders))];
+}
+async function categories() {
+  const records=await api('/categories');
+  const editorSlot=element('div');
+  const makeForm=record=>form([field('Category name','name',record?.name??'',{maxLength:100})],record?'Save category':'Add category',
+    data=>change('/categories'+(record?'/'+record.id:''),record?'PUT':'POST',data,'Category saved.')());
+  return [intro('Categories','Organize books by subject.'),box([editorSlot,makeForm()]),box(table([
+    ['Name',r=>r.name],['Actions',r=>actions(button('Edit',()=>{
+      editorSlot.replaceChildren(makeForm(r));editorSlot.querySelector('input').focus();
+    }),button('Delete',async()=>{
+      if(await confirmAction('Delete category?','Remove '+r.name+' from the category list?','Delete'))await change('/categories/'+r.id,'DELETE',undefined,'Category deleted.')();
+    },'secondary danger'))]],records))];
+}
+async function borrowers() {
+  return [intro('Borrowers','Manage borrower account access.'),box(table([
+    ['Name',r=>r.name],['Email',r=>r.email],['Status',r=>pill(r.enabled?'enabled':'disabled')],
+    ['Action',r=>button(r.enabled?'Disable':'Enable',async()=>{
+      if(!r.enabled||await confirmAction('Disable borrower?','Disable sign-in for '+r.name+'?','Disable'))await change('/users/'+r.id,'PATCH',{enabled:!r.enabled},'Account updated.')();
+    })]],await api('/users')))];
+}
+async function reports() {
+  const exportLink=element('a','Download CSV',{href:'/api/reports/circulation?format=csv',className:'button'});
+  return [intro('Circulation report','Review active and historical loans or export the report as CSV.'),exportLink,box(loanTable(await api('/reports/circulation')))];
+}
+async function policy() {
+  const record=await api('/policy');
+  return [intro('Loan policy','Changes apply when a librarian issues a book.'),box(form([
+    field('Loan length in days','loan_days',record.loan_days,{type:'number',min:1,max:90}),
+    field('Maximum active loans','max_loans',record.max_loans,{type:'number',min:1,max:20})
+  ],'Save policy',data=>change('/policy','PUT',{loan_days:Number(data.loan_days),max_loans:Number(data.max_loans)},'Policy saved.')()))];
+}
+async function profile() {
+  return [intro('Profile','Manage the name displayed in the library workspace.'),box([
+    element('p',user.email),form([field('Full name','name',user.name,{maxLength:100})],'Save profile',async data=>{
+      user=await api('/users/me','PUT',data);
+      await render();
+      notice('Profile saved.');
+    })
+  ])];
+}
+const views={dashboard,catalog,requests,loans,notifications,profile};
+const staffViews={categories,borrowers,reports,policy};
+async function render() {
+  const version=++pageVersion;
+  if(!user)return authScreen();
+  const available={...views,...(isStaff()?staffViews:{})};
+  const target=location.hash.slice(1).split('?')[0];
+  const page=Object.hasOwn(available,target)?target:'dashboard';
+  navigation(page);
+  main.setAttribute('aria-busy','true');
+  main.replaceChildren(element('div',[element('p','Loading…',{className:'loading-text'}),
+    ...Array.from({length:page==='catalog'?8:4},()=>element('span','',{className:'skeleton',ariaHidden:'true'}))
+  ],{className:'loading-grid '+page}));
+  try{
+    const content=await available[page]();
+    if(version===pageVersion){
+      main.replaceChildren(...content.filter(item=>item!=null));
+      if(page==='catalog'&&location.hash.includes('?book=')){
+        main.querySelector('.book-title')?.focus();
+      }
+    }
+  }catch(error){
+    if(version===pageVersion)main.replaceChildren(intro('Workspace unavailable',error.message),button('Retry',()=>render()));
+  }finally{
+    if(version===pageVersion)main.removeAttribute('aria-busy');
+  }
+}
+window.addEventListener('hashchange',()=>{
+  feedback.replaceChildren();
+  closeInboxMenu();
+  void render().then(()=>{if(!main.contains(document.activeElement))main.focus();});
+});
+try{user=await api('/users/me');}catch{}
+await render();
+setInterval(()=>{if(stream?.readyState!==1)void refreshUnread();},15000);
+setInterval(()=>{if(legacyInbox)void refreshUnread();},3000);
+document.addEventListener('visibilitychange',()=>void refreshUnread());

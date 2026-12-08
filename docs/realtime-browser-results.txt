@@ -1,0 +1,1 @@
+﻿Chrome: separate borrower and librarian sessions, live request/approval/rejection/issue/return/new-book/overdue toasts, unread count, persistence after reload, offline recovery on reopen, and mobile dark and light inbox verified.

@@ -1,0 +1,33 @@
+﻿<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Library Dashboard</title>
+<style>
+body{font:16px system-ui;background:#eef2f7;color:#26334b;margin:0}header{background:#254676;color:white;padding:1.5rem}main{max-width:900px;margin:auto;padding:1rem}section{background:white;border-radius:8px;padding:1rem;margin:1rem 0}input,select,button{font:inherit;padding:.5rem;margin:.2rem;max-width:100%}button{background:#254676;color:white;border:0;border-radius:4px}li{margin:.5rem 0}
+</style>
+<header><h1>Library Dashboard</h1></header>
+<main><section><h2>Overview</h2><p id="stats"></p></section>
+<section><h2>Book management</h2><form id="add"><input name="title" placeholder="Title" required><input name="author" placeholder="Author" required><button>Add book</button></form><ul id="catalog"></ul></section>
+<section><h2>Borrow a book</h2><form id="borrow"><input name="borrower" placeholder="Borrower name" required><select name="book"></select><button>Borrow</button></form><p id="message"></p></section>
+<section><h2>Current loans</h2><ul id="loans"></ul></section></main>
+<script type="module">
+import {books,borrow,returnBook} from './borrowing.mjs';
+const loans=[];
+const find=id=>document.getElementById(id);
+function list(id, entries){
+ const target=find(id); target.replaceChildren();
+ for(const [label,action] of entries){
+   const li=document.createElement('li'); li.textContent=label;
+   if(action){const button=document.createElement('button');button.textContent='Return';button.onclick=action;li.append(button);}
+   target.append(li);
+ }
+}
+function render(){
+ find('stats').textContent=books.length+' titles · '+loans.length+' active loans · '+loans.filter(loan=>loan.due<Date.now()).length+' overdue';
+ list('catalog',books.map(book=>[book.title+' by '+book.author+' ('+book.available+' available)']));
+ find('borrow').book.replaceChildren(...books.map(book=>new Option(book.title,book.id)));
+ list('loans',loans.map(loan=>[loan.borrower+' — '+books.find(book=>book.id===loan.bookId).title+' — due '+new Date(loan.due).toLocaleDateString()+(loan.due<Date.now()?' (Overdue)':''),()=>{returnBook(loan.id,books,loans);render();}]));
+}
+find('add').onsubmit=event=>{event.preventDefault();const fields=new FormData(event.target);books.push({id:Date.now(),title:fields.get('title'),author:fields.get('author'),available:1});event.target.reset();render();};
+find('borrow').onsubmit=event=>{event.preventDefault();const fields=new FormData(event.target);try{borrow(books.find(book=>book.id===Number(fields.get('book'))),fields.get('borrower'),loans);find('message').textContent='Book borrowed';render();}catch(error){find('message').textContent=error.message;}};
+render();
+</script></html>
