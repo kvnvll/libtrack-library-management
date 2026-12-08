@@ -26,7 +26,7 @@ Manual circulation makes copy availability, due dates and overdue follow-up diff
 
 [Live librarian request popup](docs/screenshots/realtime-librarian-toast.png) · [Live borrower approval popup](docs/screenshots/realtime-student-approval.png) · [Phone notification inbox](docs/screenshots/realtime-inbox-mobile-dark.png)
 
-The librarian dashboard shows six inventory and circulation measures, weekly issued and returned totals, most borrowed titles, and recent activity. Borrowers see their own due dates, history shortcuts, and available featured titles. The catalog supports sorting, pagination, detail dialogs, keyboard-accessible confirmation, and cover fallbacks.
+Implemented the librarian dashboard with six key inventory and circulation statistics, weekly borrowing and return summaries, popular book listings, and recent activities. Added borrower features for viewing personal due dates, accessing borrowing history, and browsing featured available books. Enhanced the catalog with sorting, pagination, book detail dialogs, keyboard-accessible confirmations, and fallback cover images.
 
 ## 4. Technology stack
 
