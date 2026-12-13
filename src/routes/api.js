@@ -7,9 +7,10 @@ import rateLimit from 'express-rate-limit';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { transaction } from '../db/index.js';
+import { cancelFineCheckout, createFineCheckout, listPayments, paymentReceipt, processPaymentWebhook, refreshPaymentFromProvider, verifyPaymongoSignature } from '../services/payments.js';
 import { HttpError, row } from '../utils/errors.js';
 import { authenticate, requireRole, identity, hashPassword, checkPassword, startSession, digest, sessionToken, cookieOptions } from '../services/auth.js';
-import { audit, cancelOwnRequest, issueBook, listCirculation, loanDetails, notifyAvailability, requestBook, returnBook, reviewRequest, today } from '../services/circulation.js';
+import { audit, cancelOwnRequest, issueBook, listCirculation, loanDetails, notifyAvailability, requestBook, requestBooks, returnBook, reviewRequest, today } from '../services/circulation.js';
 import { bookCover, bookLookup } from '../services/lookup.js';
 import { archiveInbox,getPreferences,inboxSnapshot,listActivity,listInbox,markActivityRead,markAllInboxRead,markInboxRead,publishActivity,savePreferences,unreadCount } from '../services/activity-notifications.js';
 
@@ -39,14 +40,21 @@ function csvCell(value) {
   if (/^[\t\r\n]|^\s*[=+@-]/u.test(content)) content = "'" + content;
   return '"' + content.replaceAll('"','""') + '"';
 }
+const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 
-export function apiRoutes(db, reminders, { reminderSecret, fetcher, notificationStreams=new Set() } = {}) {
+export function apiRoutes(db, reminders, { reminderSecret, fetcher, notificationStreams=new Set(), paymongoSecretKey, paymongoWebhookSecret, appOrigin='http://localhost:3000' } = {}) {
   const api = Router();
   const authThrottle = rateLimit({ windowMs: 15*60000, limit: 40, standardHeaders:'draft-8', legacyHeaders:false,
     message:{error:'Too many sign-in attempts. Try again later.'} });
   const passwordThrottle = rateLimit({windowMs:15*60000,limit:10,keyGenerator:req=>String(req.user.id),
     standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many password change attempts. Try again later.'}});
   const lookup = bookLookup(fetcher);
+  async function assertPickupOpen(date){
+    const day=await row(db,`SELECT $1::date>=${today} AS future,extract(dow from $1::date)::int AS weekday`,[date]);
+    const closure=await db.query('SELECT 1 FROM library_closures WHERE closed_on=$1',[date]);
+    const opening=await row(db,'SELECT is_open FROM library_operating_days WHERE weekday=$1',[day.weekday]);
+    if(!day.future||closure.rows.length||!opening.is_open)throw new HttpError(400,'Choose a future pickup date when the library is open.');
+  }
 
   api.post('/reminder-runs', async (req,res) => {
     const supplied = req.get('authorization') ?? '';
@@ -55,6 +63,13 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
       !timingSafeEqual(Buffer.from(supplied),Buffer.from(expected))) throw new HttpError(401,'Invalid scheduler credentials.');
     emptyBody.parse(req.body??{});
     res.json(await reminders());
+  });
+
+  api.post('/payments/webhook',async(req,res)=>{
+    if(!verifyPaymongoSignature(req.rawBody,req.get('paymongo-signature'),paymongoWebhookSecret))
+      throw new HttpError(400,'Invalid payment webhook signature.');
+    await processPaymentWebhook(db,req.body);
+    res.sendStatus(200);
   });
 
   api.post('/auth/register', authThrottle, async (req,res) => {
@@ -85,6 +100,26 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
   });
 
   api.use(authenticate(db));
+  api.get('/payments',async(req,res)=>res.json(await listPayments(db,req.user)));
+  api.post('/payments/:id/cancel',async(req,res)=>{
+    emptyBody.parse(req.body);
+    res.json(await cancelFineCheckout(db,pathId(req),req.user,{secretKey:paymongoSecretKey,fetcher}));
+  });
+  api.post('/payments/gcash',borrower,async(req,res)=>{
+    emptyBody.parse(req.body);
+    res.status(201).json(await createFineCheckout(db,req.user,{secretKey:paymongoSecretKey,webhookSecret:paymongoWebhookSecret,appOrigin,fetcher}));
+  });
+  api.get('/payments/:id/refresh',async(req,res)=>{
+    const paymentId=pathId(req);
+    res.json(await refreshPaymentFromProvider(db,paymentId,req.user,{secretKey:paymongoSecretKey,fetcher}));
+  });
+  api.get('/payments/:id/receipt',async(req,res)=>{
+    const payment=await paymentReceipt(db,pathId(req),req.user);
+    if(payment.status!=='paid')throw new HttpError(409,'A receipt is available after payment is verified.');
+    const allocations=(payment.allocations??[]).map(item=>'<li>'+escapeHtml(item.title)+' — ₱'+(Number(item.amount_centavos)/100).toFixed(2)+'</li>').join('');
+    if(req.query.download==='1')res.set('Content-Disposition','attachment; filename=libtrack-'+payment.receipt_number+'.html');
+    res.type('html').send(`<!doctype html><html><meta charset="utf-8"><title>LibTrack payment receipt</title><body style="font:16px system-ui;max-width:640px;margin:4rem auto;padding:1rem"><h1>LibTrack payment receipt</h1><p>Receipt: ${escapeHtml(payment.receipt_number)}</p><p>Borrower: ${escapeHtml(payment.borrower)}</p><p>Reference: ${escapeHtml(payment.reference)}</p><p>Payment date: ${new Date(payment.paid_at).toLocaleString('en-PH',{timeZone:'Asia/Manila'})}</p><h2>Paid ₱${(Number(payment.amount_centavos)/100).toFixed(2)}</h2><h3>Fine breakdown</h3><ul>${allocations}</ul><p>Provider transaction: ${escapeHtml(payment.provider_payment_id??'')}</p><button onclick="print()">Print or save as PDF</button></body></html>`);
+  });
   api.post('/auth/logout', async (req,res) => {
     emptyBody.parse(req.body??{});
     await db.query('DELETE FROM sessions WHERE token_hash=$1',[digest(sessionToken(req))]);
@@ -218,10 +253,37 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     res.set('Cache-Control','private, max-age=86400').type(cover.type).send(cover.data);
   });
 
+  api.get('/calendar',async(_req,res)=>{
+    const [closures,days]=await Promise.all([db.query('SELECT id,closed_on::text,name,kind FROM library_closures ORDER BY closed_on'),db.query('SELECT weekday,is_open FROM library_operating_days ORDER BY weekday')]);
+    res.json({closures:closures.rows,operating_days:days.rows});
+  });
+  api.post('/calendar/closures',librarian,async(req,res)=>{
+    const data=z.object({closed_on:z.iso.date(),name:text(100),kind:z.enum(['holiday','closure'])}).strict().parse(req.body);
+    res.status(201).json(await row(db,'INSERT INTO library_closures(closed_on,name,kind) VALUES($1,$2,$3) RETURNING id,closed_on::text,name,kind',[data.closed_on,data.name,data.kind]));
+  });
+  api.delete('/calendar/closures/:id',librarian,async(req,res)=>{await row(db,'DELETE FROM library_closures WHERE id=$1 RETURNING id',[pathId(req)]);res.sendStatus(204);});
+  api.put('/calendar/operating-days',librarian,async(req,res)=>{
+    const {days}=z.object({days:z.array(z.object({weekday:z.number().int().min(0).max(6),is_open:z.boolean()}).strict()).length(7)}).strict().parse(req.body);
+    if(new Set(days.map(d=>d.weekday)).size!==7)throw new HttpError(400,'Provide each weekday exactly once.');
+    await transaction(db,async client=>{for(const day of days)await client.query('INSERT INTO library_operating_days(weekday,is_open) VALUES($1,$2) ON CONFLICT(weekday) DO UPDATE SET is_open=excluded.is_open',[day.weekday,day.is_open]);});
+    res.json({days});
+  });
+
   api.get('/borrowing-requests',async(req,res)=>res.json(await listCirculation(db,req.user,false)));
   api.post('/borrowing-requests',borrower,async(req,res)=>{
-    const input=z.object({book_id:id}).strict().parse(req.body);
-    res.status(201).json(await requestBook(db,req.user.id,input.book_id));
+    const input=z.object({book_id:id.optional(),book_ids:z.array(id).min(1).max(20).optional(),pickup_on:z.iso.date().optional(),expected_return_on:z.iso.date().optional()}).strict()
+      .refine(data=>Boolean(data.book_id||data.book_ids),'Select at least one book.')
+      .refine(data=>!(data.book_id&&data.book_ids),'Send either book_id or book_ids.').parse(req.body);
+    const ids=input.book_ids??[input.book_id];
+    if(input.pickup_on)await assertPickupOpen(input.pickup_on);
+    if(input.expected_return_on){
+      const valid=await row(db,`SELECT $1::date>=${today} AS valid`,[input.expected_return_on]);
+      if(!valid.valid)throw new HttpError(400,'Expected return date cannot be in the past.');
+    }
+    if(input.expected_return_on&&input.pickup_on&&input.expected_return_on<input.pickup_on)throw new HttpError(400,'Expected return date must be on or after pickup.');
+    const options={pickup_on:input.pickup_on,expected_return_on:input.expected_return_on};
+    if(input.book_id)return res.status(201).json(await requestBook(db,req.user.id,input.book_id,options));
+    res.status(201).json(await requestBooks(db,req.user.id,ids,options));
   });
   api.patch('/borrowing-requests/:id',librarian,async(req,res)=>{
     const {status,reason}=z.object({status:z.enum(['approved','rejected','cancelled']),reason:z.string().trim().max(400).optional()}).strict().parse(req.body);
@@ -231,6 +293,30 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
   api.post('/borrowing-requests/:id/cancel',borrower,async(req,res)=>{
     emptyBody.parse(req.body);
     res.json(await cancelOwnRequest(db,req.user.id,pathId(req)));
+  });
+  api.post('/borrowing-requests/:id/reschedule',borrower,async(req,res)=>{
+    const data=z.object({pickup_on:z.iso.date(),expected_return_on:z.iso.date().nullable().optional()}).strict().parse(req.body);
+    await assertPickupOpen(data.pickup_on);
+    if(data.expected_return_on){
+      const date=await row(db,`SELECT $1::date>=${today} AS valid`,[data.expected_return_on]);
+      if(!date.valid||data.expected_return_on<data.pickup_on)throw new HttpError(400,'Expected return must be on or after the pickup date.');
+    }
+    const updated=await transaction(db,async client=>{
+      const request=await row(client,'SELECT * FROM borrowing_requests WHERE id=$1 AND borrower_id=$2 FOR UPDATE',[pathId(req),req.user.id]);
+      if(!['pending','approved'].includes(request.status))throw new HttpError(409,'Only open requests can be rescheduled.');
+      if(request.request_group_id){
+        await client.query("UPDATE borrowing_requests SET pickup_on=$1,expected_return_on=$2,status=CASE WHEN status='approved' THEN 'pending' ELSE status END WHERE request_group_id=$3 AND borrower_id=$4 AND status IN('pending','approved')",
+          [data.pickup_on,data.expected_return_on??null,request.request_group_id,req.user.id]);
+        await client.query("UPDATE borrowing_request_groups SET pickup_on=$1,expected_return_on=$2,status='pending' WHERE id=$3",
+          [data.pickup_on,data.expected_return_on??null,request.request_group_id]);
+      }else await client.query("UPDATE borrowing_requests SET pickup_on=$1,expected_return_on=$2,status=CASE WHEN status='approved' THEN 'pending' ELSE status END WHERE id=$3",
+        [data.pickup_on,data.expected_return_on??null,request.id]);
+      const result=await row(client,'SELECT * FROM borrowing_requests WHERE id=$1',[request.id]);
+      await publishActivity(client,{recipientId:req.user.id,kind:'rescheduled',title:'Pickup schedule changed',message:'Your schedule for the request was updated. Librarian review may be required.',destination:'requests',entityId:request.id});
+      await publishActivity(client,{audience:'librarian',kind:'rescheduled',title:'Borrower requested a schedule change',message:'A borrowing request pickup or return date changed and may need approval.',destination:'requests',entityId:request.id});
+      return result;
+    });
+    res.json(updated);
   });
   api.get('/borrowing-transactions',async(req,res)=>res.json(await listCirculation(db,req.user,true)));
   api.post('/borrowing-transactions',librarian,async(req,res)=>{
@@ -382,6 +468,19 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
       await rm(directory,{recursive:true,force:true,maxRetries:3});
     }
   });
+  api.get('/reports/payments',librarian,async(req,res)=>{
+    const records=await listPayments(db,req.user);
+    if(req.query.format!=='csv')return res.json(records);
+    const keys=['reference','borrower','amount_php','status','provider_session_id','provider_payment_id','created_at','paid_at','receipt_number'];
+    const rows=records.map(item=>({...item,amount_php:decimalPesos(item.amount_centavos),provider_session_id:item.provider_session_id??'',provider_payment_id:item.provider_payment_id??'',paid_at:item.paid_at??''}));
+    const directory=await mkdtemp(join(tmpdir(),'libtrack-payments-'));
+    try{
+      const reportFile=join(directory,'libtrack-payments.csv');
+      await writeFile(reportFile,[keys.join(','),...rows.map(record=>keys.map(key=>csvCell(record[key])).join(','))].join('\r\n'),{mode:0o600,flag:'wx'});
+      res.set('Cache-Control','private, no-store');
+      await new Promise((resolve,reject)=>res.download(reportFile,error=>error?reject(error):resolve()));
+    }finally{await rm(directory,{recursive:true,force:true,maxRetries:3});}
+  });
   api.get('/dashboard',async(req,res)=>{
     const own=req.user.role==='borrower';
     const params=own?[req.user.id]:[];
@@ -390,8 +489,8 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
       count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today})::int AS overdue,
       count(*) FILTER(WHERE r.status='pending')::int AS pending,
       count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today} AND l.daily_fine_centavos>0)::int AS overdue_with_fines,
-      coalesce(sum(${fineAmount}) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL),0)::text AS active_fine_centavos,
-      coalesce(sum(${fineAmount}) FILTER(WHERE l.id IS NOT NULL),0)::text AS total_fine_centavos
+      coalesce(sum(greatest(${fineAmount}-l.fine_paid_centavos,0)) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL),0)::text AS active_fine_centavos,
+      coalesce(sum(greatest(${fineAmount}-l.fine_paid_centavos,0)) FILTER(WHERE l.id IS NOT NULL),0)::text AS total_fine_centavos
       FROM borrowing_requests r LEFT JOIN borrowing_transactions l ON l.request_id=r.id`+condition,params);
     const inventory=await row(db,'SELECT count(*)::int AS titles,coalesce(sum(available),0)::int AS available FROM books WHERE NOT archived');
     res.json({...totals,...inventory});

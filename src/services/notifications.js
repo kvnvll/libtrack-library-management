@@ -3,7 +3,7 @@ import { today } from './circulation.js';
 import { publishActivity } from './activity-notifications.js';
 
 export async function generateReminders(db, emailConfigured) {
-  const created=(await db.query(`INSERT INTO notifications(transaction_id,kind,email_status)
+  let created=(await db.query(`INSERT INTO notifications(transaction_id,kind,email_status)
     SELECT l.id,CASE WHEN l.due_on<${today} THEN 'overdue' ELSE 'due_soon' END,
       CASE WHEN $1::boolean AND u.email NOT LIKE '%.invalid' THEN 'pending' ELSE 'unconfigured' END
     FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN users u ON u.id=r.borrower_id
@@ -11,6 +11,16 @@ export async function generateReminders(db, emailConfigured) {
     ORDER BY l.id
     FOR UPDATE OF l
     ON CONFLICT(transaction_id,kind) DO NOTHING RETURNING id`,[emailConfigured])).rows.length;
+  created+=(await db.query(`INSERT INTO activity_notifications(recipient_id,kind,title,message,destination,entity_id)
+    SELECT r.borrower_id,'pickup_reminder','Upcoming pickup',b.title || ' is scheduled for pickup on ' || r.pickup_on::text || '.','requests',r.id
+    FROM borrowing_requests r JOIN books b ON b.id=r.book_id
+    WHERE r.status IN('pending','approved') AND r.pickup_on BETWEEN ${today} AND ${today}+1
+    ON CONFLICT DO NOTHING RETURNING id`)).rows.length;
+  await db.query(`INSERT INTO activity_notifications(audience_role,kind,title,message,destination,entity_id)
+    SELECT 'librarian','pickup_reminder','Upcoming scheduled pickup',u.name || ' is scheduled to pick up ' || b.title || ' on ' || r.pickup_on::text || '.','requests',r.id
+    FROM borrowing_requests r JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id
+    WHERE r.status IN('pending','approved') AND r.pickup_on BETWEEN ${today} AND ${today}+1
+    ON CONFLICT DO NOTHING`);
   await db.query(`INSERT INTO activity_notifications(audience_role,kind,title,message,destination,entity_id)
     SELECT 'librarian','loan_overdue','Book overdue',b.title || ' is overdue and has not been returned.','loans',l.id
     FROM notifications n JOIN borrowing_transactions l ON l.id=n.transaction_id

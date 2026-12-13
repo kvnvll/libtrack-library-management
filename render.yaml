@@ -18,4 +18,5 @@ services:
       - key: REMINDER_SECRET
         sync: false
       # Set APP_ORIGIN only for a custom domain. Render supplies RENDER_EXTERNAL_URL.
-      # Optional dashboard variables: RESEND_API_KEY, MAIL_FROM, OPEN_LIBRARY_CONTACT.
+      # Optional integration variables: RESEND_API_KEY, MAIL_FROM, OPEN_LIBRARY_CONTACT,
+      # PAYMONGO_SECRET_KEY and PAYMONGO_WEBHOOK_SECRET. Keep payment values private.

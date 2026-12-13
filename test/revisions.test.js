@@ -386,7 +386,10 @@ test('competing approvals can be resolved without over-issuing or losing invento
   await assert.rejects(reviewRequest(db,1,a.id,'cancelled'),{status:409});
   await assert.rejects(reviewRequest(db,1,a.id,'invalid'),{status:400});
   await assert.rejects(reviewRequest(db,1,999,'cancelled'),{status:404});
-  await Promise.all([reviewRequest(db,1,a.id,'approved'),reviewRequest(db,1,b.id,'approved')]);
+  await reviewRequest(db,1,a.id,'approved');
+  await assert.rejects(reviewRequest(db,1,b.id,'approved'),{status:409});
+  // Simulate legacy/pre-approved records to keep exercising the issuance lock.
+  await db.query("UPDATE borrowing_requests SET status='approved' WHERE id=$1",[b.id]);
   const outcomes=await Promise.allSettled([issueBook(db,1,a.id),issueBook(db,1,b.id)]);
   assert.equal(outcomes.filter(result=>result.status==='fulfilled').length,1);
   const failed=outcomes.findIndex(result=>result.status==='rejected');

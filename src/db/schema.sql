@@ -96,6 +96,10 @@ ALTER TABLE activity_notifications ADD COLUMN IF NOT EXISTS entity_id integer;
 ALTER TABLE activity_notifications ADD COLUMN IF NOT EXISTS cover_id integer;
 CREATE UNIQUE INDEX IF NOT EXISTS staff_reminder_event ON activity_notifications(kind,entity_id)
  WHERE audience_role='librarian' AND kind IN ('loan_overdue','email_failure');
+CREATE UNIQUE INDEX IF NOT EXISTS borrower_pickup_event ON activity_notifications(kind,entity_id,recipient_id)
+ WHERE recipient_id IS NOT NULL AND kind='pickup_reminder';
+CREATE UNIQUE INDEX IF NOT EXISTS staff_pickup_event ON activity_notifications(kind,entity_id)
+ WHERE audience_role='librarian' AND kind='pickup_reminder';
 CREATE TABLE IF NOT EXISTS notification_preferences (
  user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
  popups boolean NOT NULL DEFAULT true, new_books boolean NOT NULL DEFAULT true,
@@ -125,3 +129,70 @@ ALTER TABLE activity_notification_reads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE library_announcements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notification_preferences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notification_archives ENABLE ROW LEVEL SECURITY;
+
+-- Additive circulation scheduling and payment records. Fine balances are
+-- calculated from the finalized fine less successful allocations.
+ALTER TABLE borrowing_requests ADD COLUMN IF NOT EXISTS expected_return_on date;
+ALTER TABLE borrowing_requests ADD COLUMN IF NOT EXISTS pickup_on date;
+ALTER TABLE borrowing_requests ADD COLUMN IF NOT EXISTS request_group_id integer;
+ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS fine_paid_centavos bigint NOT NULL DEFAULT 0 CHECK(fine_paid_centavos>=0);
+CREATE TABLE IF NOT EXISTS borrowing_request_groups (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, borrower_id integer NOT NULL REFERENCES users(id),
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','cancelled','partial','issued')),
+ pickup_on date, expected_return_on date, created_at timestamptz NOT NULL DEFAULT now()
+);
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='borrowing_requests'::regclass AND conname='borrowing_requests_group_fk') THEN
+  ALTER TABLE borrowing_requests ADD CONSTRAINT borrowing_requests_group_fk
+   FOREIGN KEY(request_group_id) REFERENCES borrowing_request_groups(id);
+ END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS library_closures (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, closed_on date NOT NULL UNIQUE,
+ name text NOT NULL, kind text NOT NULL DEFAULT 'closure' CHECK(kind IN ('holiday','closure'))
+);
+CREATE TABLE IF NOT EXISTS library_operating_days (
+ weekday smallint PRIMARY KEY CHECK(weekday BETWEEN 0 AND 6), is_open boolean NOT NULL DEFAULT true,
+ opens_at time NOT NULL DEFAULT '09:00', closes_at time NOT NULL DEFAULT '17:00',
+ CHECK(closes_at>opens_at)
+);
+ALTER TABLE library_operating_days ADD COLUMN IF NOT EXISTS opens_at time NOT NULL DEFAULT '09:00';
+ALTER TABLE library_operating_days ADD COLUMN IF NOT EXISTS closes_at time NOT NULL DEFAULT '17:00';
+CREATE TABLE IF NOT EXISTS library_special_days (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, special_on date NOT NULL UNIQUE,
+ is_open boolean NOT NULL, opens_at time, closes_at time, reason text NOT NULL,
+ CHECK((is_open AND opens_at IS NOT NULL AND closes_at IS NOT NULL AND closes_at>opens_at)
+    OR (NOT is_open AND opens_at IS NULL AND closes_at IS NULL))
+);
+CREATE TABLE IF NOT EXISTS public_holiday_cache (
+ country_code char(2) NOT NULL, holiday_year smallint NOT NULL CHECK(holiday_year BETWEEN 2000 AND 2100),
+ payload jsonb NOT NULL, fetched_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL,
+ PRIMARY KEY(country_code,holiday_year)
+);
+INSERT INTO library_operating_days(weekday,is_open) VALUES(0,false),(1,true),(2,true),(3,true),(4,true),(5,true),(6,false) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS fine_payments (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, borrower_id integer NOT NULL REFERENCES users(id),
+ amount_centavos bigint NOT NULL CHECK(amount_centavos>0), status text NOT NULL DEFAULT 'pending'
+ CHECK(status IN ('pending','paid','failed','expired')), provider text NOT NULL DEFAULT 'paymongo',
+ provider_session_id text UNIQUE, provider_payment_id text, reference text NOT NULL UNIQUE,
+ provider_live boolean NOT NULL DEFAULT false,
+ checkout_url text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+ paid_at timestamptz, expires_at timestamptz, receipt_number text UNIQUE
+);
+CREATE INDEX IF NOT EXISTS fine_payments_borrower ON fine_payments(borrower_id,created_at DESC);
+ALTER TABLE fine_payments ADD COLUMN IF NOT EXISTS provider_live boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS fine_payment_allocations (
+ payment_id integer NOT NULL REFERENCES fine_payments(id), transaction_id integer NOT NULL REFERENCES borrowing_transactions(id),
+ amount_centavos bigint NOT NULL CHECK(amount_centavos>0), PRIMARY KEY(payment_id,transaction_id)
+);
+CREATE TABLE IF NOT EXISTS payment_webhook_events (
+ event_id text PRIMARY KEY, received_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE borrowing_request_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE library_closures ENABLE ROW LEVEL SECURITY;
+ALTER TABLE library_operating_days ENABLE ROW LEVEL SECURITY;
+ALTER TABLE library_special_days ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public_holiday_cache ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fine_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fine_payment_allocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payment_webhook_events ENABLE ROW LEVEL SECURITY;

@@ -253,7 +253,7 @@ function authScreen(register=false) {
 }
 function navigation(page) {
   shell.classList.remove('signed-out');
-  const pages=[['dashboard','Overview','⌂'],['catalog','Catalog','▤'],['requests','Requests','⌕'],['loans','Loans','≡'],['notifications','Notifications','◉']];
+  const pages=[['dashboard','Overview','⌂'],['catalog','Catalog','▤'],['requests','Requests','⌕'],['calendar','Calendar','▦'],['loans','Loans','≡'],['payments','Payments','＄'],['notifications','Notifications','◉']];
   if(isStaff())pages.push(['categories','Categories','▦'],['borrowers','Borrowers','♙'],['reports','Reports','↗'],['policy','Loan policy','⚙']);
   pages.push(['profile','Profile','○']);
   nav.replaceChildren(...pages.map(([id,label,icon])=>{
@@ -362,12 +362,12 @@ function notificationLink(item){
 
 const inboxPath=item=>'/notifications/inbox/'+item.source+'/'+item.id;
 const timestamp=new Intl.DateTimeFormat('en-PH',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Manila'});
-const categoryIcons={overdue:'!',loan_overdue:'!',due_soon:'◷',new_book:'▤',availability:'▦',announcement:'◉',approved:'✓',issued:'↗',returned:'↩',rejected:'×'};
+const categoryIcons={overdue:'!',loan_overdue:'!',due_soon:'◷',pickup_reminder:'◷',payment_paid:'✓',payment_pending:'◷',payment_failed:'!',new_book:'▤',availability:'▦',announcement:'◉',approved:'✓',issued:'↗',returned:'↩',rejected:'×'};
 const iconFor=item=>element('span',categoryIcons[item.kind]??'•',{className:'notification-symbol',ariaHidden:'true'});
 
 function showNotificationToast(item,sound){
   if(toastStack.children.length>=3)toastStack.firstElementChild.dismiss();
-  const severity=['overdue','loan_overdue','email_failure'].includes(item.kind)?'danger':
+  const severity=['overdue','loan_overdue','email_failure','payment_failed'].includes(item.kind)?'danger':
     ['rejected','due_soon','cancelled','fulfillment_blocked','stock_unavailable'].includes(item.kind)?'warning':
       ['approved','issued','returned'].includes(item.kind)?'success':'info';
   const node=element('article',[iconFor(item),element('div',[element('h3',item.title),element('p',item.message),
@@ -628,7 +628,7 @@ function bookDetails(book,request,trigger){
       ['Author',book.author],['Category',book.category],['Publication',book.publisher||'Unlisted'],
       ['ISBN',book.isbn||'Unlisted'],['Availability',book.available+' of '+book.total+' copies']
     ].flatMap(([label,value])=>[element('dt',label),element('dd',value)]))],{className:'book-detail'}),
-    actions(close,request&&book.available?button('Request book',async()=>{
+    actions(close,request&&(book.available||cart.has(book.id))?button(cart.has(book.id)?'Remove from list':'Add to borrowing list',async()=>{
       dialog.close();
       await request();
     },''):null)
@@ -663,6 +663,10 @@ async function catalog() {
   const [books,categories,archived]=await Promise.all([api('/books'),api('/categories'),isStaff()?api('/books/archived'):[]]);
   const cards=element('div','',{className:'cards'});
   const editorSlot=element('div');
+  const cartSlot=element('div');
+  const cartKey='libtrack-borrow-cart-'+user.id;
+  let cart=new Set(JSON.parse(localStorage.getItem(cartKey)||'[]').map(Number));
+  const saveCart=()=>localStorage.setItem(cartKey,JSON.stringify([...cart]));
   const search=field('Search catalog','q','',{type:'search',required:false,maxLength:100,placeholder:'Title, author or ISBN'});
   const category=filterSelect('Category',[['','All categories'],...categories.map(item=>[item.id,item.name])]);
   const availability=filterSelect('Availability',[['','All books'],['available','Available now'],['unavailable','Checked out']]);
@@ -682,8 +686,12 @@ async function catalog() {
       editorSlot.replaceChildren(editor(categories,book));editorSlot.querySelector('input').focus();
     }),button('Archive',async()=>{
       if(await confirmAction('Archive book?','Archive '+book.title+' and keep its borrowing history?','Archive'))await change('/books/'+book.id,'DELETE',undefined,'Book archived.')();
-    },'secondary danger')):button('Request book',request,'');
-    if(!isStaff()&&!book.available){
+    },'secondary danger')):button(cart.has(book.id)?'Remove from list':'Add to borrowing list',async()=>{
+      if(!book.available)throw new Error('This book is currently unavailable.');
+      if(cart.has(book.id))cart.delete(book.id);else cart.add(book.id);
+      saveCart();update();
+    },'');
+    if(!isStaff()&&!book.available&&!cart.has(book.id)){
       commands.disabled=true;
       commands.textContent='Unavailable';
     }
@@ -724,6 +732,40 @@ async function catalog() {
   query.addEventListener('input',reset);
   for(const filter of [category,availability,sort])filter.input.addEventListener('change',reset);
   update();
+  const renderCart=async()=>{
+    const selected=books.filter(book=>cart.has(book.id));
+    if(!selected.length){cartSlot.replaceChildren();return;}
+    const calendar=await api('/calendar');
+    const pickup=field('Preferred pickup date','pickup_on','',{type:'date'});
+    const expected=field('Expected return date (optional)','expected_return_on','',{type:'date',required:false});
+    const closureDates=new Set(calendar.closures.map(date=>date.closed_on));
+    const openDays=new Set(calendar.operating_days.filter(day=>day.is_open).map(day=>day.weekday));
+    const todayManila=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+    pickup.querySelector('input').min=todayManila;expected.querySelector('input').min=todayManila;
+    pickup.querySelector('input').addEventListener('change',()=>{
+      const value=pickup.querySelector('input').value;
+      if(value)expected.querySelector('input').min=value;
+      if(value&&(closureDates.has(value)||!openDays.has(new Date(value+'T12:00:00Z').getUTCDay())))pickup.querySelector('input').setCustomValidity('The library is closed on that date.');
+      else pickup.querySelector('input').setCustomValidity('');
+    });
+    const submit=button('Submit borrowing request',async()=>{
+      const pickupDate=pickup.querySelector('input').value;
+      if(!pickupDate)throw new Error('Choose a pickup date.');
+      if(!pickup.querySelector('input').reportValidity())return;
+      const returnDate=expected.querySelector('input').value;
+      await api('/borrowing-requests','POST',{book_ids:[...cart],pickup_on:pickupDate,...(returnDate?{expected_return_on:returnDate}:{})});
+      cart.clear();saveCart();cartSlot.replaceChildren();update();notice('Multi-book request submitted.');
+    },'button');
+    const cartPanel=box([
+      element('h2','Borrowing list ('+selected.length+')'),
+      table([['Book',b=>b.title],['Author',b=>b.author],['Available',b=>b.available+' copies'],
+        ['Action',b=>button('Remove',()=>{cart.delete(b.id);saveCart();void renderCart();update();})]],selected),
+      element('p','Pickup dates must be future library operating days. A selected return date becomes the approved due date; otherwise the configured loan duration applies from issuance.'),
+      pickup,expected,element('div',[element('small','Closed dates: '+calendar.closures.map(c=>c.closed_on+' · '+c.name).join(', ')||'none listed'),submit])
+    ]);
+    cartSlot.replaceChildren(cartPanel);
+  };
+  void renderCart();
   const add=isStaff()?button('Add book',()=>{
       if(!categories.length)throw new Error('Create a category first.');
       editorSlot.replaceChildren(editor(categories));editorSlot.querySelector('input').focus();
@@ -743,13 +785,13 @@ async function catalog() {
       ['Action',book=>button('Restore',change('/books/'+book.id+'/restore','PATCH',{},'Book restored.'))]
     ],archived):element('p','No books are archived.',{className:'empty-state'})
   ],{className:'panel'}):null;
-  return [intro('Book catalog','Search by title, author or ISBN, then narrow your results by category or availability.'),
+  return [intro('Book catalog','Search by title, author or ISBN, then narrow your results by category or availability.'),cartSlot,
     box([element('div',[search,category.label,availability.label,sort.label],{className:'catalog-tools'}),
       element('div',[summary,actions(clear,add)],{className:'panel-heading catalog-summary'})]),editorSlot,archive,cards,pagination];
 }
 async function requests() {
   const records=await api('/borrowing-requests');
-  const columns=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Requested',r=>formatDate(r.created_at)],['Status',r=>pill(r.status)]];
+  const columns=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Requested',r=>formatDate(r.created_at)],['Pickup',r=>formatDate(r.pickup_on)],['Expected return',r=>formatDate(r.expected_return_on)],['Status',r=>pill(r.status)]];
   if(isStaff())columns.push(['Actions',r=>{
     if(r.status==='pending')return actions(
       button('Approve',change('/borrowing-requests/'+r.id,'PATCH',{status:'approved'},'Request approved.')),
@@ -772,15 +814,72 @@ async function requests() {
     );
     return '—';
   }]);
-  else columns.push(['Actions',r=>['pending','approved'].includes(r.status)?button('Cancel request',async()=>{
-    if(await confirmAction('Cancel your request?','Cancel your request for '+r.title+'?','Cancel request')){
-      await change('/borrowing-requests/'+r.id+'/cancel','POST',{},'Request cancelled.')();
-    }
-  }):'—']);
+  else columns.push(['Actions',r=>['pending','approved'].includes(r.status)?actions(
+    button('Change schedule',()=>{
+      const pickup=field('Pickup date','pickup_on',r.pickup_on?.slice(0,10)??'',{type:'date'});
+      const expected=field('Expected return date (optional)','expected_return_on',r.expected_return_on?.slice(0,10)??'',{type:'date',required:false});
+      const dialog=openDialog('Change pickup schedule',form([pickup,expected],'Request change',async data=>{
+        await api('/borrowing-requests/'+r.id+'/reschedule','POST',{pickup_on:data.pickup_on,expected_return_on:data.expected_return_on||null});
+        dialog.close();await render();notice('Schedule change submitted.');
+      }));
+    }),
+    button('Cancel request',async()=>{
+      if(await confirmAction('Cancel your request?','Cancel your request for '+r.title+'?','Cancel request'))
+        await change('/borrowing-requests/'+r.id+'/cancel','POST',{},'Request cancelled.')();
+    })
+  ): '—']);
   return [intro('Borrowing requests',isStaff()?'Review incoming requests and issue approved copies.':'Follow your requests from submission to issuance.'),
     recordBrowser(records,[['','All requests'],['pending','Pending review'],['approved','Ready to issue'],['issued','Issued'],['rejected','Rejected'],['cancelled','Cancelled']],
       shown=>table(columns,shown),'No borrowing requests match this status.')];
 }
+async function calendarPage(){
+  const [calendar,requestsList]=await Promise.all([api('/calendar'),api('/borrowing-requests')]);
+  const closures=box([element('h2','Holidays and closures'),calendar.closures.length?table([
+    ['Date',item=>formatDate(item.closed_on)],['Name',item=>item.name],['Type',item=>item.kind],
+    ...(isStaff()?[['Action',item=>button('Remove',change('/calendar/closures/'+item.id,'DELETE',undefined,'Closure removed.'))]]:[])
+  ],calendar.closures):element('p','No closures are listed.',{className:'empty-state'})]);
+  const days=box([element('h2','Library operating days'),table([['Weekday',d=>['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][d.weekday]],['Status',d=>d.is_open?'Open':'Closed']],calendar.operating_days)]);
+  const scheduleColumns=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Pickup',r=>formatDate(r.pickup_on)],
+    ['Expected return',r=>formatDate(r.expected_return_on)],['Status',r=>pill(r.status)]];
+  const scheduled=requestsList.filter(r=>r.pickup_on||['pending','approved'].includes(r.status));
+  let schedules;
+  if(isStaff()){
+    const period=filterSelect('View',[['day','Daily'],['week','Weekly'],['month','Monthly']]);
+    const anchor=field('Reference date','schedule_date',new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Manila'}).format(new Date()),{type:'date'});
+    const result=element('div');
+    const update=()=>{
+      const selected=anchor.querySelector('input').value;
+      const start=new Date(selected+'T12:00:00Z');
+      if(period.input.value==='week')start.setUTCDate(start.getUTCDate()-((start.getUTCDay()+6)%7));
+      const end=new Date(start);end.setUTCDate(start.getUTCDate()+6);
+      const filtered=scheduled.filter(item=>{
+        if(!item.pickup_on)return false;
+        if(period.input.value==='day')return item.pickup_on===selected;
+        if(period.input.value==='month')return item.pickup_on.slice(0,7)===selected.slice(0,7);
+        const date=new Date(item.pickup_on+'T12:00:00Z');
+        return date>=start&&date<=end;
+      });
+      result.replaceChildren(filtered.length?table(scheduleColumns,filtered):element('p','No pickups are scheduled in this period.',{className:'empty-state'}));
+    };
+    period.input.addEventListener('change',update);anchor.querySelector('input').addEventListener('change',update);update();
+    schedules=box([element('h2','Borrowing schedule'),element('div',[period.label,anchor],{className:'record-tools'}),result]);
+  }else schedules=box([element('h2','Your borrowing schedule'),table(scheduleColumns,scheduled)]);
+  const sections=[intro('Library calendar','Choose an open pickup date from the catalog borrowing list. Holidays and closed days are checked by the server.'),closures,days,schedules];
+  if(isStaff()){
+    const kind=element('select',[element('option','Holiday',{value:'holiday'}),element('option','Temporary closure',{value:'closure'})],{name:'kind'});
+    const add=form([field('Closed date','closed_on','',{type:'date'}),field('Name','name','',{maxLength:100}),element('label',['Type',kind])],'Add closure',async data=>{
+      await api('/calendar/closures','POST',{closed_on:data.closed_on,name:data.name,kind:data.kind});await render();notice('Closure added.');
+    });
+    const dayInputs=calendar.operating_days.map(day=>{const input=element('input','',{type:'checkbox',checked:day.is_open});input.dataset.weekday=String(day.weekday);return element('label',[['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][day.weekday],input]);});
+    const saveDays=button('Save operating days',async()=>{
+      const values=[...main.querySelectorAll('[data-weekday]')].map(input=>({weekday:Number(input.dataset.weekday),is_open:input.checked}));
+      await api('/calendar/operating-days','PUT',{days:values});await render();notice('Operating days saved.');
+    });
+    sections.push(box([element('h2','Manage closures'),add]),box([element('h2','Set weekly hours'),element('div',dayInputs,{className:'grid'}),saveDays]));
+  }
+  return sections;
+}
+
 const formatFine = centavos => {
   const amount=BigInt(centavos??0);
   return '₱'+(amount/100n).toLocaleString('en-PH')+'.'+String(amount%100n).padStart(2,'0');
@@ -793,7 +892,7 @@ function loanTable(records,staffActions=false) {
   const cols=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Issued',r=>formatDate(r.issued_on)],['Due',r=>formatDate(r.due_on)],
     ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days],
     ['Daily fine',r=>formatFine(r.daily_fine_centavos)],
-    ['Late fine',r=>element('span',[formatFine(r.fine_centavos),element('small',r.returned_on?' Final':' Current',{className:'muted'})])]];
+    ['Fine outstanding',r=>element('span',[formatFine(r.unpaid_fine_centavos??r.fine_centavos),element('small',r.fine_paid_centavos&&BigInt(r.fine_paid_centavos)>0n?' Remaining after payment':r.returned_on?' Final':' Current',{className:'muted'})])]];
   if(staffActions)cols.push(['Actions',r=>r.returned_on?'—':button('Record return',async()=>{
     const quote=await api('/returns/'+r.id+'/preview');
     const message='Confirm the return of '+r.title+'. '+quote.overdue_days+' overdue days × '+formatFine(quote.daily_fine_centavos)+' per day. Final late fine: '+formatFine(quote.fine_centavos)+'.';
@@ -826,7 +925,8 @@ async function notifications() {
   const category=filterSelect('Category',[['','All categories'],['approved','Approvals'],['rejected','Rejections'],['submitted','Request confirmations'],
     ['new_request','New requests'],['cancelled','Cancellations'],['student_cancelled','Student cancellations'],['issued','Book issued'],
     ['returned','Returns'],['new_book','New books'],['availability','Availability'],['due_soon','Due soon'],['overdue','Overdue'],
-    ['loan_overdue','Overdue monitoring'],['registration','New students'],['announcement','Announcements'],['policy','Policy'],['account','Account'],
+    ['pickup_reminder','Scheduled pickup'],['payment_pending','Payment pending'],['payment_paid','Payment successful'],['payment_failed','Payment failed'],
+    ['rescheduled','Schedule changes'],['loan_overdue','Overdue monitoring'],['registration','New students'],['announcement','Announcements'],['policy','Policy'],['account','Account'],
     ['stock_low','Low stock'],['stock_unavailable','Unavailable stock'],['fulfillment_blocked','Blocked requests'],['email_failure','Email failures']]);
   const search=field('Search notifications','search','',{type:'search',required:false,maxLength:100});
   const results=element('div',element('p','Loading notifications…'));
@@ -980,6 +1080,55 @@ async function reports() {
   const exportLink=element('a','Download CSV',{href:'/api/reports/circulation?format=csv',className:'button'});
   return [intro('Circulation report','Review active and historical loans or export the report as CSV.'),exportLink,box(loanTable(await api('/reports/circulation')))];
 }
+async function payments() {
+  const [records,stats,loans]=await Promise.all([api('/payments'),api('/dashboard'),isStaff()?Promise.resolve([]):api('/borrowing-transactions')]);
+  const heading=isStaff()?'Payment management':'Fine payments';
+  const pay=isStaff()||BigInt(stats.total_fine_centavos??0)<=0n?null:button('Pay outstanding fines with GCash',async()=>{
+    const started=await api('/payments/gcash','POST',{});
+    location.assign(started.checkout_url);
+  },'button');
+  const cols=[['Reference',r=>r.reference],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),
+    ['Amount',r=>'₱'+(Number(r.amount_centavos)/100).toFixed(2)],['Status',r=>pill(r.status)],
+    ['Created',r=>formatDate(r.created_at)],['Transaction',r=>r.provider_payment_id??'—'],
+    ['Receipt',r=>r.status==='paid'?actions(
+      element('a','View / print',{href:'/api/payments/'+r.id+'/receipt',target:'_blank',rel:'noopener'}),
+      element('a','Download receipt',{href:'/api/payments/'+r.id+'/receipt?download=1',download:'libtrack-receipt.html'})):'—'],
+    ['Actions',r=>['pending','failed'].includes(r.status)?actions(
+      r.checkout_url?element('a',r.status==='failed'?'Retry checkout':'Continue checkout',{href:r.checkout_url,target:'_blank',rel:'noopener'}):null,
+      button('Refresh status',async()=>{await api('/payments/'+r.id+'/refresh');await render();}),
+      button('Cancel checkout',async()=>{
+        if(await confirmAction('Cancel checkout?','This will expire the provider session so it can no longer be paid.','Cancel checkout')){
+          const current=await api('/payments/'+r.id+'/cancel','POST',{});await render();
+          notice(current.status==='paid'?'PayMongo confirmed payment before cancellation; fine settlement is recorded.':'Checkout cancelled.');
+        }
+      },'secondary danger')
+    ):'—']];
+  let recordsPanel;
+  if(isStaff()){
+    const status=filterSelect('Status',[['','All'],['pending','Pending'],['paid','Paid'],['failed','Failed'],['expired','Expired']]);
+    const borrowerSearch=field('Borrower','borrower_search','',{type:'search',required:false});
+    const from=field('From','from','',{type:'date',required:false}),to=field('To','to','',{type:'date',required:false});
+    const results=element('div');
+    const update=()=>{
+      const filtered=records.filter(item=>(!status.input.value||item.status===status.input.value)
+        &&item.borrower.toLowerCase().includes(borrowerSearch.querySelector('input').value.toLowerCase())
+        &&(!from.querySelector('input').value||item.created_at.slice(0,10)>=from.querySelector('input').value)
+        &&(!to.querySelector('input').value||item.created_at.slice(0,10)<=to.querySelector('input').value));
+      results.replaceChildren(filtered.length?table(cols,filtered):element('p','No payment records match these filters.',{className:'empty-state'}));
+    };
+    for(const input of [status.input,borrowerSearch.querySelector('input'),from.querySelector('input'),to.querySelector('input')])input.addEventListener('input',update);
+    const report=element('a','Download payment report',{href:'/api/reports/payments?format=csv',className:'button'});
+    recordsPanel=box([element('h2',heading),element('div',[status.label,borrowerSearch,from,to],{className:'record-tools'}),report,results]);update();
+  }else recordsPanel=recordBrowser(records,[['','All payments'],['pending','Pending'],['paid','Paid'],['failed','Failed'],['expired','Expired']],
+    shown=>table(cols,shown),'No payment records match this status.');
+  const filterBox=box([recordsPanel]);
+  if(isStaff())return [intro(heading,'Review provider references and the current payment state. Filter by status, borrower and date; export a CSV report.'),filterBox];
+  const balances=loans.filter(loan=>BigInt(loan.unpaid_fine_centavos??loan.fine_centavos)>0n);
+  return [intro(heading,'Outstanding fines are calculated by LibTrack. Payment is completed on PayMongo’s secure hosted checkout.'),
+    box([element('h2','Outstanding fines · ₱'+(Number(stats.total_fine_centavos)/100).toFixed(2)),
+      element('p','Amounts are assigned to your oldest unpaid fines. GCash checkout is limited to ₱100,000 per payment; larger balances can be paid in multiple verified transactions.'),
+      balances.length?table([['Book',item=>item.title],['Due',item=>formatDate(item.due_on)],['Fine remaining',item=>formatFine(item.unpaid_fine_centavos)]],balances):element('p','You have no unpaid fines.',{className:'empty-state'}),pay]),filterBox];
+}
 async function policy() {
   const record=await api('/policy');
   const fineEnabled=filterSelect('Late fines',[['yes','Enabled'],['no','Disabled']]);
@@ -1052,7 +1201,7 @@ async function profile() {
     box([element('h2','Sign-in email'),element('p','Enter your current password to change your email. An email change signs you out on other devices.'),emailForm]),
     box([element('h2','Password'),passwordOptions])];
 }
-const views={dashboard,catalog,requests,loans,notifications,profile};
+const views={dashboard,catalog,requests,calendar:calendarPage,loans,payments,notifications,profile};
 const staffViews={categories,borrowers,reports,policy};
 async function render() {
   const version=++pageVersion;

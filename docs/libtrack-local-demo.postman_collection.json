@@ -1,0 +1,319 @@
+{
+  "info": {
+    "name": "LibTrack — Local Postman demonstration",
+    "description": "Run against the embedded preview on localhost:3000. In the active local Postman environment, set localDemoPassword from DEMO_PASSWORD in the ignored .env.local-demo file. Keep the variable's shared value blank. Keep the localhost cookie jar enabled. Use the Librarian Login first. Create Category creates a uniquely named disposable record, and Delete Category cleans it up.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "noauth"
+  },
+  "variable": [
+    {
+      "key": "localLibrarianEmail",
+      "value": "librarian01@libtrack.invalid"
+    },
+    {
+      "key": "localDemoPassword",
+      "value": ""
+    },
+    {
+      "key": "demoCategoryName",
+      "value": ""
+    },
+    {
+      "key": "categoryId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "01 Librarian Login",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Origin",
+            "value": "http://localhost:3000"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "http://localhost:3000/api/auth/login",
+        "description": "No Authorization header. The response sets the libtrack session cookie for localhost.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"{{localLibrarianEmail}}\",\n  \"password\": \"{{localDemoPassword}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.collectionVariables.unset(\"categoryId\");"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Librarian session is issued\", () => {",
+              "  pm.expect(pm.response.json().role).to.eql(\"librarian\");",
+              "  pm.expect(pm.response.headers.get(\"Set-Cookie\")).to.match(/^libtrack=[a-f0-9]{64};/i);",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 Get Books",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "http://localhost:3000/api/books",
+        "description": ""
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Books are returned as an array\", () => pm.expect(pm.response.json()).to.be.an(\"array\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 Get Categories",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "http://localhost:3000/api/categories",
+        "description": ""
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Categories are returned as an array\", () => pm.expect(pm.response.json()).to.be.an(\"array\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 Create Category",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Origin",
+            "value": "http://localhost:3000"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "http://localhost:3000/api/categories",
+        "description": "",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"{{demoCategoryName}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.collectionVariables.set(\"demoCategoryName\", \"Postman Demo \" + Date.now());"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 201\", () => pm.response.to.have.status(201));",
+              "if (pm.response.code === 201) pm.collectionVariables.set(\"categoryId\", String(pm.response.json().id));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 Rename Category",
+      "request": {
+        "method": "PUT",
+        "header": [
+          {
+            "key": "Origin",
+            "value": "http://localhost:3000"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "http://localhost:3000/api/categories/{{categoryId}}",
+        "description": "",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"{{demoCategoryName}} Updated\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (!pm.collectionVariables.get(\"categoryId\")) throw new Error(\"Run Create Category first.\");"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"The same category is renamed\", () => {",
+              "  pm.expect(String(pm.response.json().id)).to.eql(pm.collectionVariables.get(\"categoryId\"));",
+              "  pm.expect(pm.response.json().name).to.eql(pm.collectionVariables.get(\"demoCategoryName\") + \" Updated\");",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "06 Delete Category",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          {
+            "key": "Origin",
+            "value": "http://localhost:3000"
+          }
+        ],
+        "url": "http://localhost:3000/api/categories/{{categoryId}}",
+        "description": ""
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (!pm.collectionVariables.get(\"categoryId\")) throw new Error(\"Run Create Category first.\");"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 204\", () => pm.response.to.have.status(204));",
+              "if (pm.response.code === 204) pm.collectionVariables.unset(\"categoryId\");"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "07 Open Library ISBN Lookup",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "http://localhost:3000/api/external/books/9780451524935",
+        "description": ""
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Open Library metadata matches the ISBN\", () => {",
+              "  pm.expect(pm.response.json().isbn).to.eql(\"9780451524935\");",
+              "  pm.expect(pm.response.json().title).to.be.a(\"string\");",
+              "});"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "08 Optional Logout",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Origin",
+            "value": "http://localhost:3000"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "http://localhost:3000/api/auth/logout",
+        "description": "Ends the session after the demonstration.",
+        "body": {
+          "mode": "raw",
+          "raw": "{}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"HTTP 204\", () => pm.response.to.have.status(204));"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

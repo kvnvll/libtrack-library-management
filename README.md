@@ -2,7 +2,7 @@
 
 CS-12 · ELEC3 · A circulation workspace for campus librarians and borrowers.
 
-**Live URL:** Pending an authorized deployment. The local URL is http://localhost:3000.
+**Live URL:** [LibTrack on Render](https://libtrack-library-management.onrender.com). The local preview runs at http://localhost:3000.
 
 ## 2. Problem statement, objectives and intended users
 
@@ -23,6 +23,16 @@ Late fines use **Manila calendar days overdue × the rate saved when the loan wa
 - Manila-calendar due dates, in-app reminders, optional Resend and configurable loan length and limit.
 - Borrower access controls, profiles and CSV circulation reports.
 - A shared notification center with personal circulation updates, staff alerts, library announcements, unread badges, and optional live popups. Each reader can mark or archive notices independently.
+- Grouped multi-title borrowing requests with pickup-date selection, optional custom return dates, librarian holiday closures and weekly operating days.
+- PayMongo hosted GCash checkout for outstanding fines, signed webhook verification, idempotent settlement, payment history and printable receipts. Payment creation is disabled until server-side PayMongo credentials are configured.
+
+### GCash sandbox setup
+
+Set `PAYMONGO_SECRET_KEY` to a PayMongo **test secret key** and `PAYMONGO_WEBHOOK_SECRET` to the signing secret for a test-mode webhook. In PayMongo Developers → Webhooks, point an endpoint at `https://<your-public-host>/api/payments/webhook` and subscribe to `checkout_session.payment.paid`. Keep both values in the host's secret environment settings; never put them in browser code. The app requests GCash-only hosted checkout, allocates the server-calculated amount against outstanding fines, and marks an allocation paid only after a signed webhook or server-side session refresh confirms a paid provider transaction with matching currency and amount. The return URL alone never settles a fine. Payment attempts are refreshed against the Checkout Session; active checkouts can be retried or explicitly cancelled. Receipts can be viewed and downloaded at `/api/payments/:id/receipt` after verification.
+
+The sandbox flow must be exercised with PayMongo's current test-mode payment instructions and a reachable webhook URL. This workspace cannot confirm merchant eligibility, GCash activation, or an actual PayMongo transaction because it has no provider credentials or public webhook endpoint. A production secret key and live webhook secret are required before accepting live payments.
+
+Requests may contain `book_ids` (up to 20) plus `pickup_on` and optional `expected_return_on`; the legacy `book_id` request remains supported. Pickup dates must be future open days and cannot fall on a configured closure. An approved custom return date is used at issuance; otherwise the policy duration (seven days by default) is counted from actual issuance. Calendar closures and operating days are managed by librarians in Calendar.
 
 ![Librarian dashboard at desktop size](docs/screenshots/premium-dashboard-desktop.png)
 
@@ -53,6 +63,7 @@ flowchart LR
   E -->|Parameterized SQL| P[(PostgreSQL)]
   E -->|ISBN metadata| O[Open Library]
   E -->|Optional reminder email| R[Resend]
+  E <-->|Hosted GCash checkout and signed webhook| M[PayMongo]
   G[Scheduled GitHub workflow] -->|Authorized HTTPS| E
 ```
 
@@ -104,6 +115,11 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | GET | /external/covers/:id | Retrieve a catalog cover | — | 200 image | Signed in |
 | GET | /borrowing-requests | List requests | — | 200 `[{"id":1,"status":"pending"}]` | Signed in, scoped |
 | POST | /borrowing-requests | Request a book | `{"book_id":21}` | 201 `{"id":25,"status":"pending"}` | Borrower |
+| POST | /borrowing-requests | Submit a grouped request with optional schedule | `{"book_ids":[21,22],"pickup_on":"2026-12-16","expected_return_on":"2026-12-22"}` | 201 group ID and request records | Borrower |
+| POST | /borrowing-requests/:id/reschedule | Change a pending or approved pickup schedule | `{"pickup_on":"2026-12-17","expected_return_on":null}` | 200 updated request | Borrower, scoped |
+| GET | /calendar | Read closures and operating days | — | 200 calendar data | Signed in |
+| POST · DELETE | /calendar/closures | Add or remove a closure | POST accepts `closed_on`, `name`, `kind` | 201 or 204 | Librarian |
+| PUT | /calendar/operating-days | Set weekly opening days | `{"days":[{"weekday":0,"is_open":false}]}` (all seven days required) | 200 saved days | Librarian |
 | PATCH | /borrowing-requests/:id | Approve or reject pending requests, or cancel approved requests | `{"status":"approved"}`, `{"status":"rejected"}`, or `{"status":"cancelled"}` | 200 `{"id":25,"status":"cancelled"}` | Librarian |
 | POST | /borrowing-requests/:id/cancel | Cancel own pending or approved request | `{}` | 200 cancelled request | Borrower |
 | GET | /borrowing-transactions | List loans and history | — | 200 `[{"id":1,"status":"returned"}]` | Signed in, scoped |
@@ -111,6 +127,12 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | GET | /returns/{id}/preview | Get a fresh fine quote for an open loan | — | 200 loan with `fine_centavos` | Librarian |
 | GET | /users/{id}/loans | Borrower loan and fine details | — | 200 scoped loan rows | Librarian |
 | POST | /returns | Record return | `{"transaction_id":21,"expected_fine_centavos":"1500"}` | 201 `{"id":21,"returned_on":"2026-12-07"}` | Librarian |
+| POST | /payments/gcash | Create or reuse a checkout for server-calculated unpaid fines | `{}` | 201 checkout URL and payment ID | Borrower |
+| GET | /payments | List scoped payments | — | 200 payment records | Signed in, borrowers scoped |
+| GET | /payments/:id/refresh | Refresh a pending payment from PayMongo | — | 200 verified local status | Signed in, scoped |
+| POST | /payments/:id/cancel | Expire a pending provider checkout | `{}` | 200 expired or latest verified status | Signed in, scoped |
+| GET | /payments/:id/receipt | View/print verified receipt | — | 200 HTML receipt | Signed in, scoped |
+| POST | /payments/webhook | Receive signed PayMongo event | Provider webhook payload | 200 acknowledged event | PayMongo signature |
 | GET | /notifications | List notices | — | 200 `[{"id":1,"kind":"overdue"}]` | Signed in, scoped |
 | GET | /notifications/activity | List role announcements and personal activity | — | 200 `[{"id":1,"kind":"new_book","read_at":null}]` | Signed in, scoped |
 | GET | /notifications/unread | Count unread activity and personal reminders | — | 200 `{"count":2}` | Signed in, scoped |
@@ -129,6 +151,7 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | GET | /policy | Read loan limits | — | 200 `{"loan_days":7,"max_loans":3}` | Signed in |
 | PUT | /policy | Set loan limits | `{"loan_days":7,"max_loans":3}` | 200 `{"loan_days":7,"max_loans":3}` | Librarian |
 | GET | /reports/circulation | Read loan report | — | 200 `[{"id":1,"status":"borrowed"}]` | Librarian |
+| GET | /reports/payments?format=csv | Download payment transactions | — | 200 CSV attachment | Librarian |
 | GET | /reports/circulation?format=csv | Download CSV | — | 200 CSV attachment | Librarian |
 | GET | /dashboard | Read workspace totals | — | 200 `{"titles":20,"active":13,"overdue":7}` | Signed in, scoped |
 
@@ -148,6 +171,23 @@ ISBN and cover requests time out after eight seconds. Metadata uses a bounded on
 Browser verification imported George Orwell's *1984* (ISBN 9780451524935) through LibTrack, saved the book, and displayed its cover from the app's proxy. An earlier ISBN lookup returned the temporary-unavailable message, and the simulated timeout exercise verified that manual entry can still save. [Metadata import](docs/screenshots/open-library-import.png) · [Catalog cover](docs/screenshots/open-library-cover.png)
 
 During the premium UI verification, live ISBN metadata requests returned temporary errors. The browser confirmed manual entry after a simulated timeout, and the previously verified edition of *1984* loaded its real cover through the redesigned catalog. [Refreshed catalog cover evidence](docs/screenshots/premium-open-library-cover.png)
+
+### Local PayMongo sandbox run
+
+1. Start with a non-production database and run `npm run migrate`, then set `PAYMONGO_SECRET_KEY=sk_test_...` in `.env` and restart LibTrack.
+2. Expose the local port through an HTTPS tunnel and register `https://<tunnel-host>/api/payments/webhook` in PayMongo Developers → Webhooks. Subscribe to `checkout_session.payment.paid`; set the endpoint's signing secret as `PAYMONGO_WEBHOOK_SECRET` and restart again.
+3. Sign in as a seeded borrower with an overdue loan, open **Payments**, and start GCash checkout. PayMongo redirects back to LibTrack, but only a valid signed webhook or server-side provider refresh changes a payment to Paid.
+4. Check **Payments** for status/reference; use **Refresh status** to query PayMongo while a checkout is pending. Open **View / print receipt** after it is verified.
+5. Use PayMongo's test-mode checkout instructions to exercise success and failure. To check signature rejection, replay a webhook with a changed body or signature. Automated tests cover local provider responses, invalid amounts, duplicate delivery, failed checkout, pending status, expiration, and single settlement.
+
+Never use a live key or real borrower fines for sandbox checks. GCash sandbox availability depends on the PayMongo test account and enabled payment methods.
+
+### Deploying to Render
+
+1. Back up the Supabase database and apply the additive migration to the intended database with `npm run migrate` using that database's secure `DATABASE_URL` and TLS settings.
+2. Deploy the code to Render only after confirming the migration succeeded. Keep `DATABASE_URL`, `PAYMONGO_SECRET_KEY`, and `PAYMONGO_WEBHOOK_SECRET` in Render's private environment settings. Set production PayMongo live credentials only after merchant and GCash eligibility are confirmed.
+3. Register `https://<your-render-host>/api/payments/webhook` in the matching PayMongo mode and subscribe to the paid and failed Checkout Session events. Configure `APP_ORIGIN` if using a custom domain.
+4. Verify `/health`, borrower and librarian sign-in, scheduled requests, and a sandbox payment before enabling live payment credentials. Do not deploy or migrate production automatically as part of this change.
 
 ## 9. Installation and run commands
 
@@ -180,6 +220,8 @@ On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From Pow
 | APP_ORIGIN | Exact browser origin. Use HTTPS in production and omit trailing slash. |
 | NODE_ENV | Development or production. Production enables Secure cookies and Render proxy support. |
 | REMINDER_SECRET | Random secret shared with the optional scheduled job |
+| PAYMONGO_SECRET_KEY | Optional PayMongo secret key (`sk_test_...` for sandbox; keep server-side) |
+| PAYMONGO_WEBHOOK_SECRET | Optional signing secret for the PayMongo webhook endpoint |
 | RESEND_API_KEY | Optional Resend server key |
 | MAIL_FROM | Verified Resend sender |
 | OPEN_LIBRARY_CONTACT | Contact email for identification during regular Open Library use. Optional for low-volume lookup. |
@@ -188,6 +230,8 @@ On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From Pow
 ## 11. Database setup, ERD, sample data and test accounts
 
 `policies` stores `fine_enabled` and `daily_fine_centavos`. Each `borrowing_transactions` record stores its own rate plus nullable `final_overdue_days` and `final_fine_centavos`. The additive migration preserves prior users, catalog, circulation and notifications. Existing returned loans retain their historic dates and are finalized at the grandfathered zero rate.
+
+The same additive schema migration creates `fine_payments`, `fine_payment_allocations`, webhook event idempotency records, `library_closures`, `library_operating_days`, and request group records. Apply `npm run migrate` before deploying new application code. No production database was migrated by this change.
 
 Apply `npm run migrate` before startup. Seed data is inserted in one transaction with a marker that makes reruns safe. Use a demo database with fictional identities. A successful seed creates the following records in a fresh database.
 
@@ -293,7 +337,7 @@ Render documents 750 free instance hours per workspace per month, idle spin-down
 
 The [final audit](docs/final-system-audit.md) records the actual local release checks, remaining hosted-verification steps, publication commands, and instructor compliance matrix.
 
-Use a separate hosted demonstration database. Follow the [Supabase and Render setup](docs/production-deployment.md). Store the connection string and scheduler/email secrets in provider settings. Use verified TLS for hosted PostgreSQL. Apply the migration before deploying an upgrade. Keep `DEMO_PASSWORD` in the environment that runs the seed. Changing it later leaves existing seeded account passwords unchanged. Render and Supabase provisioning, production TLS and cookies, remote scheduling, and real email delivery still require verification.
+Use a separate hosted demonstration database. Follow the [Supabase and Render setup](docs/production-deployment.md). Store the connection string and scheduler/email secrets in provider settings. Use verified TLS for hosted PostgreSQL. Apply the migration before deploying an upgrade. Keep `DEMO_PASSWORD` in the environment that runs the seed. Changing it later leaves existing seeded account passwords unchanged. The Render deployment passed the public database health check, both sign-ins, secure session cookies, and the librarian CSV download over HTTPS. The scheduled GitHub workflow and real email delivery still require live verification.
 
 ## 14. AI Slop vs. engineered comparison
 
