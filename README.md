@@ -177,8 +177,8 @@ During the premium UI verification, live ISBN metadata requests returned tempora
 
 ### Deploying to Render
 
-1. Back up the Supabase database and apply the additive migration to the intended database with `npm run migrate` using that database's secure `DATABASE_URL` and TLS settings.
-2. Deploy the code to Render only after confirming the migration succeeded. Keep `DATABASE_URL` in Render's private environment settings. Configure `APP_ORIGIN` if using a custom domain.
+1. Keep `DATABASE_URL` in Render's private environment settings and configure `APP_ORIGIN` if using a custom domain.
+2. Deploy the code. Hosted startup applies the idempotent additive migration under a PostgreSQL advisory lock before accepting traffic; check the deploy logs for startup errors.
 3. Verify `/health`, borrower and librarian sign-in, scheduled requests, the simulated GCash flow and receipt download. No payment gateway credentials or webhook setup are used.
 
 ## 9. Installation and run commands
@@ -221,9 +221,9 @@ On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From Pow
 
 `policies` stores `fine_enabled` and `daily_fine_centavos`. Each `borrowing_transactions` record stores its own rate plus nullable `final_overdue_days` and `final_fine_centavos`. The additive migration preserves prior users, catalog, circulation and notifications. Existing returned loans retain their historic dates and are finalized at the grandfathered zero rate.
 
-The same additive schema migration preserves historical `fine_payments` and creates separate `demo_fine_payments` and payment-to-fine reference links, `library_closures`, `library_operating_days`, and request group records. Successful simulated GCash payments update linked fine balances in the same transaction. Apply `npm run migrate` before deploying new application code. No production database was migrated by this change.
+The same additive schema migration preserves historical `fine_payments` and creates separate `demo_fine_payments` and payment-to-fine reference links, `library_closures`, `library_operating_days`, and request group records. Successful simulated GCash payments update linked fine balances in the same transaction. Hosted startup applies the schema before serving requests; `npm run migrate` remains available for a manual migration. No production database was migrated during development.
 
-Apply `npm run migrate` before startup. Seed data is inserted in one transaction with a marker that makes reruns safe. Use a demo database with fictional identities. A successful seed creates the following records in a fresh database.
+Seed data is inserted in one transaction with a marker that makes reruns safe. Use a demo database with fictional identities. A successful seed creates the following records in a fresh database.
 
 | Table | Records |
 | --- | ---: |

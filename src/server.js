@@ -1,4 +1,5 @@
 import { createDatabase } from './db/index.js';
+import { migrateDatabase } from './db/migrate.js';
 import { createApp } from './app.js';
 import { reminderRunner } from './services/notifications.js';
 
@@ -20,6 +21,7 @@ async function startHostedServer() {
   const db = createDatabase();
   db.on('error',error=>console.error('Idle database connection failed',error.code ?? error.name));
   try {
+    await migrateDatabase(db);
     const {rowCount}=await db.query(`SELECT 1 FROM policies p WHERE p.id=1
       AND p.fine_enabled IS NOT NULL AND p.daily_fine_centavos IS NOT NULL
       AND to_regclass('notification_archives') IS NOT NULL
@@ -30,7 +32,7 @@ async function startHostedServer() {
     if(rowCount!==1)throw Object.assign(new Error(),{code:'SCHEMA_NOT_READY'});
   } catch(error) {
     await db.end();
-    throw new Error('Database startup check failed ('+(error.code??error.name)+'). Verify TLS and run npm run migrate.');
+    throw new Error('Automatic database migration or startup check failed ('+(error.code??error.name)+'). Verify DATABASE_URL and TLS settings.');
   }
   const run = reminderRunner(db,{key:process.env.RESEND_API_KEY,from:process.env.MAIL_FROM});
   const catchUp = () => run().catch(()=>{});

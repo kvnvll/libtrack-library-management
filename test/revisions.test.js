@@ -1,9 +1,9 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
 import { createApp } from '../src/app.js';
 import { seedData } from '../src/db/seed-data.js';
+import { migrateDatabase } from '../src/db/migrate.js';
 import { testDatabase } from '../support/database.js';
 import { hashPassword, checkPassword } from '../src/services/auth.js';
 import { issueBook, requestBook, returnBook, reviewRequest, today } from '../src/services/circulation.js';
@@ -424,7 +424,6 @@ test('password and upstream boundaries contain bad input and failed responses',a
 test('legacy request constraint upgrades in place and schema reapplication preserves rows',async t=>{
   const db=await testDatabase();
   t.after(()=>db.close());
-  const schema=await readFile(new URL('../src/db/schema.sql',import.meta.url),'utf8');
   await db.query('ALTER TABLE borrowing_requests DROP CONSTRAINT borrowing_requests_status_check');
   await db.query("ALTER TABLE borrowing_requests ADD CONSTRAINT borrowing_requests_status_check CHECK(status IN ('pending','approved','rejected','issued'))");
   await db.query("INSERT INTO users(name,email,password_hash) VALUES ('Fixture','fixture@demo.invalid','unused')");
@@ -435,10 +434,7 @@ test('legacy request constraint upgrades in place and schema reapplication prese
   await db.query('ALTER TABLE policies DROP COLUMN fine_enabled, DROP COLUMN daily_fine_centavos');
   await db.query('ALTER TABLE borrowing_transactions DROP COLUMN daily_fine_centavos, DROP COLUMN final_overdue_days, DROP COLUMN final_fine_centavos');
   await db.query("INSERT INTO borrowing_transactions(request_id,issued_on,due_on,returned_on) VALUES (1,'2026-10-01','2026-10-08','2026-10-11')");
-  const migration=async()=>{
-    const connection=await db.connect();
-    try {await connection.exec(schema);} finally {connection.release();}
-  };
+  const migration=()=>migrateDatabase(db);
   await migration();
   await migration();
   assert.equal((await reviewRequest(db,1,1,'cancelled')).status,'cancelled');
