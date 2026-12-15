@@ -25,6 +25,7 @@ async function startHostedServer() {
       AND to_regclass('notification_archives') IS NOT NULL
       AND to_regclass('library_announcements') IS NOT NULL
       AND to_regclass('fine_payments') IS NOT NULL
+      AND to_regclass('demo_fine_payments') IS NOT NULL
       AND to_regclass('library_closures') IS NOT NULL`);
     if(rowCount!==1)throw Object.assign(new Error(),{code:'SCHEMA_NOT_READY'});
   } catch(error) {
@@ -34,10 +35,7 @@ async function startHostedServer() {
   const run = reminderRunner(db,{key:process.env.RESEND_API_KEY,from:process.env.MAIL_FROM});
   const catchUp = () => run().catch(()=>{});
   const app=createApp(db,run,{origin,proxy,
-    reminderSecret:process.env.REMINDER_SECRET,
-    paymongoSecretKey:process.env.PAYMONGO_SECRET_KEY,
-    paymongoWebhookSecret:process.env.PAYMONGO_WEBHOOK_SECRET,
-    appOrigin:origin});
+    reminderSecret:process.env.REMINDER_SECRET});
   const server = app.listen(port,proxy?'0.0.0.0':'localhost',()=>{
     console.log('LibTrack listening on port '+port);
     void catchUp();

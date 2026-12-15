@@ -72,10 +72,13 @@ CREATE TABLE IF NOT EXISTS activity_notifications (
  kind text NOT NULL,
  title text NOT NULL,
  message text NOT NULL,
- destination text NOT NULL CHECK(destination IN ('catalog','requests','loans')),
+ destination text NOT NULL CHECK(destination IN ('catalog','requests','loans','payments')),
  created_at timestamptz NOT NULL DEFAULT now(),
  CHECK ((recipient_id IS NULL) <> (audience_role IS NULL))
 );
+ALTER TABLE activity_notifications DROP CONSTRAINT IF EXISTS activity_notifications_destination_check;
+ALTER TABLE activity_notifications ADD CONSTRAINT activity_notifications_destination_check
+ CHECK(destination IN ('catalog','requests','loans','payments'));
 CREATE INDEX IF NOT EXISTS activity_notice_recipient ON activity_notifications(recipient_id,id DESC) WHERE recipient_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS activity_notice_role ON activity_notifications(audience_role,id DESC) WHERE audience_role IS NOT NULL;
 CREATE TABLE IF NOT EXISTS activity_notification_reads (
@@ -188,6 +191,38 @@ CREATE TABLE IF NOT EXISTS fine_payment_allocations (
 CREATE TABLE IF NOT EXISTS payment_webhook_events (
  event_id text PRIMARY KEY, received_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS demo_fine_payments (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ borrower_id integer NOT NULL REFERENCES users(id),
+ amount_centavos bigint NOT NULL CHECK(amount_centavos>0),
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','successful','failed','cancelled')),
+ payment_method text NOT NULL DEFAULT 'GCash' CHECK(payment_method='GCash'),
+ reference text NOT NULL UNIQUE,
+ description text NOT NULL,
+ attempt_count integer NOT NULL DEFAULT 1 CHECK(attempt_count>0),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(),
+ paid_at timestamptz,
+ receipt_number text UNIQUE
+);
+ALTER TABLE demo_fine_payments DROP CONSTRAINT IF EXISTS demo_fine_payments_payment_method_check;
+UPDATE demo_fine_payments
+ SET payment_method='GCash',
+     reference=replace(reference,'LIBTRACK-DEMO-','LIBTRACK-GCASH-'),
+     description=replace(replace(description,'DEMO only; simulation does not settle fines','simulated GCash payment'),
+       'DEMO only; no real charge or fine settlement','simulated GCash payment'),
+     receipt_number=replace(receipt_number,'DEMO-RCP-LIBTRACK-DEMO-','RCP-LIBTRACK-GCASH-');
+ALTER TABLE demo_fine_payments ALTER COLUMN payment_method SET DEFAULT 'GCash';
+ALTER TABLE demo_fine_payments ADD CONSTRAINT demo_fine_payments_payment_method_check CHECK(payment_method='GCash');
+CREATE INDEX IF NOT EXISTS demo_fine_payments_borrower ON demo_fine_payments(borrower_id,created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS demo_fine_payments_one_pending_per_borrower
+ ON demo_fine_payments(borrower_id) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS demo_fine_payment_links (
+ demo_payment_id integer NOT NULL REFERENCES demo_fine_payments(id) ON DELETE CASCADE,
+ transaction_id integer NOT NULL REFERENCES borrowing_transactions(id),
+ fine_amount_centavos bigint NOT NULL CHECK(fine_amount_centavos>0),
+ PRIMARY KEY(demo_payment_id,transaction_id)
+);
 ALTER TABLE borrowing_request_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE library_closures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE library_operating_days ENABLE ROW LEVEL SECURITY;
@@ -196,3 +231,5 @@ ALTER TABLE public_holiday_cache ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fine_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE fine_payment_allocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payment_webhook_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_fine_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_fine_payment_links ENABLE ROW LEVEL SECURITY;

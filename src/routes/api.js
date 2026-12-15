@@ -7,7 +7,9 @@ import rateLimit from 'express-rate-limit';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { transaction } from '../db/index.js';
-import { cancelFineCheckout, createFineCheckout, listPayments, paymentReceipt, processPaymentWebhook, refreshPaymentFromProvider, verifyPaymongoSignature } from '../services/payments.js';
+import { listPayments, paymentReceipt } from '../services/payments.js';
+import { cancelDemoPayment, createDemoFinePayment, demoPaymentReceipt, generateDemoPaymentQr, getDemoFinePayment,
+  listDemoFinePayments, retryDemoPayment, simulateDemoPayment } from '../services/demo-payments.js';
 import { HttpError, row } from '../utils/errors.js';
 import { authenticate, requireRole, identity, hashPassword, checkPassword, startSession, digest, sessionToken, cookieOptions } from '../services/auth.js';
 import { audit, cancelOwnRequest, issueBook, listCirculation, loanDetails, notifyAvailability, requestBook, requestBooks, returnBook, reviewRequest, today } from '../services/circulation.js';
@@ -18,6 +20,7 @@ const text = max => z.string().trim().min(1).max(max);
 const email = z.string().trim().pipe(z.email().max(254)).transform(value => value.toLowerCase());
 const password = z.string().min(12).max(128);
 const passwordChange = z.object({current_password:z.string().min(1).max(128),new_password:password}).strict();
+const demoOutcome = z.object({outcome:z.enum(['successful','failed'])}).strict();
 const id = z.number().int().min(1).max(2147483647);
 const pathId = request => id.parse(Number(request.params.id));
 const isbn = z.string().trim().transform(value=>value.replace(/[ -]/g,'').toUpperCase()).pipe(z.string().regex(/^(?:\d{9}[\dX]|\d{13})$/,'Enter a 10- or 13-character ISBN.'));
@@ -42,7 +45,7 @@ function csvCell(value) {
 }
 const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 
-export function apiRoutes(db, reminders, { reminderSecret, fetcher, notificationStreams=new Set(), paymongoSecretKey, paymongoWebhookSecret, appOrigin='http://localhost:3000' } = {}) {
+export function apiRoutes(db, reminders, { reminderSecret, fetcher, notificationStreams=new Set() } = {}) {
   const api = Router();
   const authThrottle = rateLimit({ windowMs: 15*60000, limit: 40, standardHeaders:'draft-8', legacyHeaders:false,
     message:{error:'Too many sign-in attempts. Try again later.'} });
@@ -63,13 +66,6 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
       !timingSafeEqual(Buffer.from(supplied),Buffer.from(expected))) throw new HttpError(401,'Invalid scheduler credentials.');
     emptyBody.parse(req.body??{});
     res.json(await reminders());
-  });
-
-  api.post('/payments/webhook',async(req,res)=>{
-    if(!verifyPaymongoSignature(req.rawBody,req.get('paymongo-signature'),paymongoWebhookSecret))
-      throw new HttpError(400,'Invalid payment webhook signature.');
-    await processPaymentWebhook(db,req.body);
-    res.sendStatus(200);
   });
 
   api.post('/auth/register', authThrottle, async (req,res) => {
@@ -101,17 +97,35 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
 
   api.use(authenticate(db));
   api.get('/payments',async(req,res)=>res.json(await listPayments(db,req.user)));
-  api.post('/payments/:id/cancel',async(req,res)=>{
+  api.get('/payments/demo',async(req,res)=>res.json(await listDemoFinePayments(db,req.user)));
+  api.post('/payments/demo',borrower,async(req,res)=>{
     emptyBody.parse(req.body);
-    res.json(await cancelFineCheckout(db,pathId(req),req.user,{secretKey:paymongoSecretKey,fetcher}));
+    const result=await createDemoFinePayment(db,req.user);
+    res.status(201).json({...result,checkout_url:'/gcash-checkout.html?id='+result.payment.id});
   });
-  api.post('/payments/gcash',borrower,async(req,res)=>{
+  api.get('/payments/demo/:id/qr',async(req,res)=>{
+    const {payment,qr}=await generateDemoPaymentQr(db,pathId(req),req.user);
+    if(req.query.download==='1')res.set('Content-Disposition','attachment; filename=libtrack-gcash-'+payment.reference+'.png');
+    res.type('png').send(qr);
+  });
+  api.get('/payments/demo/:id/receipt',async(req,res)=>{
+    const payment=await demoPaymentReceipt(db,pathId(req),req.user);
+    if(req.query.download==='1')res.set('Content-Disposition','attachment; filename=libtrack-'+payment.receipt_number+'.html');
+    const fines=(payment.related_fines??[]).map(item=>'<li>'+escapeHtml(item.title)+' — ₱'+(Number(item.amount_centavos)/100).toFixed(2)+'</li>').join('');
+    res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GCash payment receipt</title><body><main><p><strong>LIBTRACK · SIMULATED PAYMENT</strong></p><h1>GCash payment receipt</h1><p>This is a simulated payment record. Linked fines are marked Paid in LibTrack for academic presentation only. No GCash transaction was verified and no money was transferred.</p><hr><p>Receipt: ${escapeHtml(payment.receipt_number)}</p><p>Student: ${escapeHtml(payment.student_name)}</p><p>Reference: ${escapeHtml(payment.reference)}</p><p>Payment method: GCash</p><p>Payment date: ${new Date(payment.paid_at).toLocaleString('en-PH',{timeZone:'Asia/Manila'})}</p><h2>Simulated amount ₱${(Number(payment.amount_centavos)/100).toFixed(2)}</h2><h3>Related fines (paid in LibTrack)</h3><ul>${fines||'<li>Sample fee; no fine was associated.</li>'}</ul></main></body></html>`);
+  });
+  api.get('/payments/demo/:id',async(req,res)=>res.json(await getDemoFinePayment(db,pathId(req),req.user)));
+  api.post('/payments/demo/:id/simulate',borrower,async(req,res)=>{
+    const {outcome}=demoOutcome.parse(req.body);
+    res.json(await simulateDemoPayment(db,pathId(req),req.user,outcome));
+  });
+  api.post('/payments/demo/:id/retry',borrower,async(req,res)=>{
     emptyBody.parse(req.body);
-    res.status(201).json(await createFineCheckout(db,req.user,{secretKey:paymongoSecretKey,webhookSecret:paymongoWebhookSecret,appOrigin,fetcher}));
+    res.json(await retryDemoPayment(db,pathId(req),req.user));
   });
-  api.get('/payments/:id/refresh',async(req,res)=>{
-    const paymentId=pathId(req);
-    res.json(await refreshPaymentFromProvider(db,paymentId,req.user,{secretKey:paymongoSecretKey,fetcher}));
+  api.post('/payments/demo/:id/cancel',borrower,async(req,res)=>{
+    emptyBody.parse(req.body);
+    res.json(await cancelDemoPayment(db,pathId(req),req.user));
   });
   api.get('/payments/:id/receipt',async(req,res)=>{
     const payment=await paymentReceipt(db,pathId(req),req.user);

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0756b8">
+  <title>GCash Payment · LibTrack</title>
+  <link rel="stylesheet" href="/css/gcash-checkout.css">
+  <script type="module" src="/js/gcash-checkout.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#payment-main">Skip to payment</a>
+  <header class="wallet-header">
+    <a class="wallet-brand" href="/#payments" aria-label="Back to LibTrack payments">
+      <span class="wallet-mark" aria-hidden="true">G</span>
+      <span><strong>GCash</strong><small>LibTrack checkout</small></span>
+    </a>
+  </header>
+  <main id="payment-main" class="payment-shell">
+    <a class="back-link" href="/#payments">← Back to LibTrack</a>
+    <div class="page-heading">
+      <p class="eyebrow">LIBTRACK · GCASH</p>
+      <h1>Review your payment</h1>
+      <p>Confirm the amount and payment details before continuing.</p>
+    </div>
+    <div id="payment-content" aria-live="polite">
+      <section class="loading-card"><span class="loading-spinner" aria-hidden="true"></span><p>Loading payment…</p></section>
+    </div>
+  </main>
+  <footer class="checkout-footer">Simulated payment only. No MPIN, OTP, password, or wallet credentials are requested.</footer>
+</body>
+</html>

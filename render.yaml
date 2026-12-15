@@ -17,9 +17,5 @@ services:
         value: /etc/secrets/supabase-ca.pem
       - key: REMINDER_SECRET
         sync: false
-      - key: PAYMONGO_SECRET_KEY
-        sync: false
-      - key: PAYMONGO_WEBHOOK_SECRET
-        sync: false
       # Set APP_ORIGIN only for a custom domain. Render supplies RENDER_EXTERNAL_URL.
       # Other optional integration variables: RESEND_API_KEY, MAIL_FROM, OPEN_LIBRARY_CONTACT.

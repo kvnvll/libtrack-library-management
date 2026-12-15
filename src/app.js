@@ -23,14 +23,14 @@ export function createApp(db, reminders, options = {}) {
     imgSrc:["'self'"],
     upgradeInsecureRequests: options.proxy ? [] : null
   }},strictTransportSecurity:options.proxy ? undefined : false}));
-  app.use(express.json({limit:'128kb',verify:(req,_res,buffer)=>{req.rawBody=Buffer.from(buffer);}}));
+  app.use(express.json({limit:'128kb'}));
   app.get('/health',async(req,res)=>{
     await db.query('SELECT 1');
     res.json({status:'ok'});
   });
   app.use('/api',(req,res,next)=>{
     res.set('Cache-Control','no-store');
-    if (!['GET','HEAD','OPTIONS'].includes(req.method) && !['/reminder-runs','/payments/webhook'].includes(req.path)) {
+    if (!['GET','HEAD','OPTIONS'].includes(req.method) && req.path!=='/reminder-runs') {
       if(req.get('origin')!==origin) throw new HttpError(403,'Request origin is not allowed.');
       if(req.method!=='DELETE' && !req.is('application/json')) throw new HttpError(400,'Send an application/json request.');
     }

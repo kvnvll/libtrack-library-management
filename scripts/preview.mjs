@@ -34,8 +34,7 @@ async function startPreview() {
   try {
     await seedData(db,password);
     const reminders=reminderRunner(db,{});
-    app=createApp(db,reminders,{origin,paymongoSecretKey:process.env.PAYMONGO_SECRET_KEY,
-      paymongoWebhookSecret:process.env.PAYMONGO_WEBHOOK_SECRET,appOrigin:origin});
+    app=createApp(db,reminders,{origin});
     await new Promise((ready,failed)=>{
       server=app.listen(port,'localhost',ready);
       server.once('error',failed);

@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import net from 'node:net';
 import { createApp } from '../src/app.js';
 import { testDatabase } from '../support/database.js';
@@ -18,7 +17,7 @@ async function start(db,t,optionsForOrigin){
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   return origin;
 }
-test('calendar and payment APIs enforce roles, verify a signed settlement, and issue scoped receipts',async t=>{
+test('calendar and simulated payment APIs enforce roles and record the disclosed fine settlement',async t=>{
   const db=await testDatabase();t.after(()=>db.close());
   const password='LibTrack test password';
   const hash=await hashPassword(password);
@@ -27,10 +26,7 @@ test('calendar and payment APIs enforce roles, verify a signed settlement, and i
   await db.query("INSERT INTO books(category_id,title,author,total,available) VALUES(1,'Overdue fine','Author',2,1),(1,'Scheduled title','Author',1,1)");
   await db.query("INSERT INTO borrowing_requests(borrower_id,book_id,status) VALUES(2,1,'issued')");
   await db.query(`INSERT INTO borrowing_transactions(request_id,issued_on,due_on,daily_fine_centavos) VALUES(1,${today}-10,${today}-2,500)`);
-  let checkoutBody;
-  const webhookSecret='webhook-test-secret';
-  const origin=await start(db,t,origin=>({origin,appOrigin:origin,paymongoSecretKey:'sk_test_api',paymongoWebhookSecret:webhookSecret,
-    fetcher:async(_url,options)=>{checkoutBody=JSON.parse(options.body);return Response.json({data:{id:'cs_api',attributes:{checkout_url:'https://checkout.paymongo.com/api'}}});}}));
+  const origin=await start(db,t,origin=>({origin,fetcher:async()=>{throw new Error('No external payment provider may be contacted.');}}));
   async function login(email){
     const response=await fetch(origin+'/api/auth/login',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email,password})});
     assert.equal(response.status,200);
@@ -61,25 +57,22 @@ test('calendar and payment APIs enforce roles, verify a signed settlement, and i
   assert.equal(issued.status,201);
   assert.equal((await issued.json()).due_on,returnDate);
 
-  const startPay=await fetch(origin+'/api/payments/gcash',{method:'POST',headers:headers(borrower),body:'{}'});
-  assert.equal(startPay.status,201);
-  assert.equal((await startPay.json()).checkout_url,'https://checkout.paymongo.com/api');
-  assert.equal(checkoutBody.data.attributes.line_items[0].amount,1000);
-  const reference=checkoutBody.data.attributes.reference_number;
-  const event={data:{id:'evt_api',type:'event',attributes:{type:'checkout_session.payment.paid',livemode:false,data:{id:'cs_api',attributes:{reference_number:reference,payments:[{id:'pay_api',attributes:{status:'paid',amount:1000,currency:'PHP'}}]}}}}};
-  const raw=Buffer.from(JSON.stringify(event)),timestamp=String(Math.floor(Date.now()/1000));
-  const signature=createHmac('sha256',webhookSecret).update(timestamp+'.').update(raw).digest('hex');
-  const webhook=await fetch(origin+'/api/payments/webhook',{method:'POST',headers:{'Content-Type':'application/json','Paymongo-Signature':`t=${timestamp},te=${signature},li=`},body:raw});
-  assert.equal(webhook.status,200);
-  const payments=await (await fetch(origin+'/api/payments',{headers:{Cookie:borrower}})).json();
-  assert.equal(payments[0].status,'paid');
-  const receipt=await fetch(origin+'/api/payments/'+payments[0].id+'/receipt',{headers:{Cookie:borrower}});
+  const providerCheckout=await fetch(origin+'/api/payments/gcash',{method:'POST',headers:headers(borrower),body:'{}'});
+  assert.equal(providerCheckout.status,404);
+  const providerWebhook=await fetch(origin+'/api/payments/webhook',{method:'POST',headers:headers(borrower),body:'{}'});
+  assert.equal(providerWebhook.status,404);
+  const started=await fetch(origin+'/api/payments/demo',{method:'POST',headers:headers(borrower),body:'{}'});
+  assert.equal(started.status,201);
+  const transaction=await started.json();
+  const settled=await fetch(origin+'/api/payments/demo/'+transaction.payment.id+'/simulate',{method:'POST',headers:headers(borrower),
+    body:JSON.stringify({outcome:'successful'})});
+  assert.equal((await settled.json()).status,'successful');
+  assert.equal((await db.query('SELECT fine_paid_centavos::text FROM borrowing_transactions WHERE id=1')).rows[0].fine_paid_centavos,'1000');
+  const receipt=await fetch(origin+'/api/payments/demo/'+transaction.payment.id+'/receipt',{headers:{Cookie:borrower}});
   assert.equal(receipt.status,200);
-  assert.match(await receipt.text(),/Fine breakdown/);
+  assert.match(await receipt.text(),/Related fines \(paid in LibTrack\)/);
   const other=await login('other@api.invalid');
-  const hiddenReceipt=await fetch(origin+'/api/payments/'+payments[0].id+'/receipt',{headers:{Cookie:other}});
+  const hiddenReceipt=await fetch(origin+'/api/payments/demo/'+transaction.payment.id+'/receipt',{headers:{Cookie:other}});
   assert.equal(hiddenReceipt.status,404);
-  const forged=await fetch(origin+'/api/payments/webhook',{method:'POST',headers:{'Content-Type':'application/json','Paymongo-Signature':`t=${timestamp},te=bad,li=`},body:raw});
-  assert.equal(forged.status,400);
 });
 

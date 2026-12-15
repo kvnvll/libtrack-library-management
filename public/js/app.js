@@ -48,7 +48,6 @@ let legacyInbox=false;
 let reloadInbox;
 let menuVersion=0;
 const isStaff=()=>user?.role==='librarian';
-const localGcashDemo=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 
 function element(tag, content='', props={}) {
   const node=document.createElement(tag);
@@ -355,7 +354,7 @@ function closeInboxMenu(){
 
 function notificationLink(item){
   const bookId=item.destination==='catalog'&&item.entity_id;
-  const label=item.destination==='catalog'?(bookId?'View book':'View catalog'):item.destination==='requests'?'View requests':'View loans';
+  const label=item.destination==='catalog'?(bookId?'View book':'View catalog'):item.destination==='requests'?'View requests':item.destination==='payments'?'View payments':'View loans';
   const link=element('a',label,{href:'#'+item.destination+(bookId?'?book='+bookId:''),className:'button secondary'});
   link.addEventListener('click',closeInboxMenu);
   return link;
@@ -363,15 +362,17 @@ function notificationLink(item){
 
 const inboxPath=item=>'/notifications/inbox/'+item.source+'/'+item.id;
 const timestamp=new Intl.DateTimeFormat('en-PH',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Manila'});
-const categoryIcons={overdue:'!',loan_overdue:'!',due_soon:'◷',pickup_reminder:'◷',payment_paid:'✓',payment_pending:'◷',payment_failed:'!',new_book:'▤',availability:'▦',announcement:'◉',approved:'✓',issued:'↗',returned:'↩',rejected:'×'};
+const categoryIcons={overdue:'!',loan_overdue:'!',due_soon:'◷',pickup_reminder:'◷',payment_paid:'✓',payment_pending:'◷',payment_failed:'!',demo_payment_successful:'✓',demo_payment_pending:'◷',demo_payment_failed:'!',demo_payment_cancelled:'×',new_book:'▤',availability:'▦',announcement:'◉',approved:'✓',issued:'↗',returned:'↩',rejected:'×'};
 const iconFor=item=>element('span',categoryIcons[item.kind]??'•',{className:'notification-symbol',ariaHidden:'true'});
+const notificationCopy=(item,value)=>item.kind?.startsWith('demo_payment_')
+  ?value.replace(/^DEMO:\s*/i,'').replace(/\bdemo\b/gi,'simulated'):value;
 
 function showNotificationToast(item,sound){
   if(toastStack.children.length>=3)toastStack.firstElementChild.dismiss();
-  const severity=['overdue','loan_overdue','email_failure','payment_failed'].includes(item.kind)?'danger':
-    ['rejected','due_soon','cancelled','fulfillment_blocked','stock_unavailable'].includes(item.kind)?'warning':
-      ['approved','issued','returned'].includes(item.kind)?'success':'info';
-  const node=element('article',[iconFor(item),element('div',[element('h3',item.title),element('p',item.message),
+  const severity=['overdue','loan_overdue','email_failure','payment_failed','demo_payment_failed'].includes(item.kind)?'danger':
+    ['rejected','due_soon','cancelled','demo_payment_cancelled','fulfillment_blocked','stock_unavailable'].includes(item.kind)?'warning':
+      ['approved','issued','returned','demo_payment_successful'].includes(item.kind)?'success':'info';
+  const node=element('article',[iconFor(item),element('div',[element('h3',notificationCopy(item,item.title)),element('p',notificationCopy(item,item.message)),
     element('small',timestamp.format(new Date(item.created_at))),notificationLink(item)])],{className:'notification-toast '+severity});
   const important=severity==='danger';
   const bar=element('span','',{className:'toast-progress',hidden:important});
@@ -442,7 +443,7 @@ async function renderInboxMenu(){
       });
     if(version!==menuVersion||inboxPanel.hidden)return;
     inboxPanel.replaceChildren(heading,items.length?element('ul',items.map(item=>element('li',[
-      iconFor(item),element('div',[element('strong',item.title),element('small',timestamp.format(new Date(item.created_at))),
+      iconFor(item),element('div',[element('strong',notificationCopy(item,item.title)),element('small',timestamp.format(new Date(item.created_at))),
         notificationLink(item),item.read_at?element('small','Read'):button('Mark read',async()=>{
           if(legacyInbox)await api('/notifications/activity/'+item.id,'PATCH',{read:true});
           else await api(inboxPath(item),'PATCH',{action:'read'});
@@ -890,10 +891,15 @@ const finePolicyText = policy => policy.fine_enabled
   : 'Late fines are disabled for newly issued loans.';
 
 function loanTable(records,staffActions=false) {
+  const fineState=r=>{
+    const remaining=BigInt(r.unpaid_fine_centavos??r.fine_centavos??0);
+    const paid=BigInt(r.fine_paid_centavos??0);
+    return remaining===0n&&paid>0n?' Paid':paid>0n?' Remaining after payment':r.returned_on?' Final':' Current';
+  };
   const cols=[['Book',r=>r.title],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),['Issued',r=>formatDate(r.issued_on)],['Due',r=>formatDate(r.due_on)],
     ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days],
     ['Daily fine',r=>formatFine(r.daily_fine_centavos)],
-    ['Fine outstanding',r=>element('span',[formatFine(r.unpaid_fine_centavos??r.fine_centavos),element('small',r.fine_paid_centavos&&BigInt(r.fine_paid_centavos)>0n?' Remaining after payment':r.returned_on?' Final':' Current',{className:'muted'})])]];
+    ['Fine outstanding',r=>element('span',[formatFine(r.unpaid_fine_centavos??r.fine_centavos),element('small',fineState(r),{className:'muted'})])]];
   if(staffActions)cols.push(['Actions',r=>r.returned_on?'—':button('Record return',async()=>{
     const quote=await api('/returns/'+r.id+'/preview');
     const message='Confirm the return of '+r.title+'. '+quote.overdue_days+' overdue days × '+formatFine(quote.daily_fine_centavos)+' per day. Final late fine: '+formatFine(quote.fine_centavos)+'.';
@@ -927,6 +933,7 @@ async function notifications() {
     ['new_request','New requests'],['cancelled','Cancellations'],['student_cancelled','Student cancellations'],['issued','Book issued'],
     ['returned','Returns'],['new_book','New books'],['availability','Availability'],['due_soon','Due soon'],['overdue','Overdue'],
     ['pickup_reminder','Scheduled pickup'],['payment_pending','Payment pending'],['payment_paid','Payment successful'],['payment_failed','Payment failed'],
+    ['demo_payment_pending','Simulated payment pending'],['demo_payment_successful','Simulated payment successful'],['demo_payment_failed','Simulated payment failed'],['demo_payment_cancelled','Simulated payment cancelled'],
     ['rescheduled','Schedule changes'],['loan_overdue','Overdue monitoring'],['registration','New students'],['announcement','Announcements'],['policy','Policy'],['account','Account'],
     ['stock_low','Low stock'],['stock_unavailable','Unavailable stock'],['fulfillment_blocked','Blocked requests'],['email_failure','Email failures']]);
   const search=field('Search notifications','search','',{type:'search',required:false,maxLength:100});
@@ -945,7 +952,7 @@ async function notifications() {
       const entries=pages.flat();
       more.hidden=pages.at(-1).length<20;
       results.replaceChildren(entries.length?element('ul',entries.map(item=>element('li',[
-        iconFor(item),element('div',[element('h3',item.title),element('p',item.message),
+        iconFor(item),element('div',[element('h3',notificationCopy(item,item.title)),element('p',notificationCopy(item,item.message)),
           element('small',timestamp.format(new Date(item.created_at))),item.cover_id?coverFor({title:item.title,cover_id:item.cover_id}):null]),
         actions(notificationLink(item),item.read_at?element('small','Read'):button('Mark read',async()=>{
           await api(inboxPath(item),'PATCH',{action:'read'});await refreshUnread();await load();
@@ -1048,7 +1055,7 @@ async function legacyNotifications() {
   return [intro('Notifications',activity?'Activity and due-date reminders from this preview. Refresh this page for new activity.':'This preview only supports due-date reminders.'),
     localPreview?element('p',liveInbox):null,
     activity?box([element('h2','Recent activity'),activity.length?table([
-      ['Notification',item=>item.title],['Details',item=>item.message],
+      ['Notification',item=>notificationCopy(item,item.title)],['Details',item=>notificationCopy(item,item.message)],
       ['Received',item=>timestamp.format(new Date(item.created_at))],
       ['Status',item=>item.read_at?'Read':button('Mark read',change('/notifications/activity/'+item.id,'PATCH',{read:true},'Notification marked read.'))]
     ],activity):element('p','No activity notifications yet.')]):null,
@@ -1082,30 +1089,21 @@ async function reports() {
   return [intro('Circulation report','Review active and historical loans or export the report as CSV.'),exportLink,box(loanTable(await api('/reports/circulation')))];
 }
 async function payments() {
-  const [records,stats,loans]=await Promise.all([api('/payments'),api('/dashboard'),isStaff()?Promise.resolve([]):api('/borrowing-transactions')]);
+  const [records,stats,loans,demoRecords]=await Promise.all([
+    api('/payments'),api('/dashboard'),isStaff()?Promise.resolve([]):api('/borrowing-transactions'),
+    api('/payments/demo')
+  ]);
   const heading=isStaff()?'Payment management':'Fine payments';
-  const pay=isStaff()||BigInt(stats.total_fine_centavos??0)<=0n?null:button(localGcashDemo?'Preview GCash demo':'Pay outstanding fines with GCash',async()=>{
-    if(localGcashDemo){gcashDemo();return;}
-    const started=await api('/payments/gcash','POST',{});
+  const gcash=isStaff()?null:button('Pay with GCash',async()=>{
+    const started=await api('/payments/demo','POST',{});
     location.assign(started.checkout_url);
-  },'button');
-  const demoPreview=isStaff()||localGcashDemo?null:button('Preview GCash demo (no real payment)',()=>gcashDemo());
+  });
   const cols=[['Reference',r=>r.reference],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),
     ['Amount',r=>'₱'+(Number(r.amount_centavos)/100).toFixed(2)],['Status',r=>pill(r.status)],
     ['Created',r=>formatDate(r.created_at)],['Transaction',r=>r.provider_payment_id??'—'],
     ['Receipt',r=>r.status==='paid'?actions(
       element('a','View / print',{href:'/api/payments/'+r.id+'/receipt',target:'_blank',rel:'noopener'}),
-      element('a','Download receipt',{href:'/api/payments/'+r.id+'/receipt?download=1',download:'libtrack-receipt.html'})):'—'],
-    ['Actions',r=>['pending','failed'].includes(r.status)?actions(
-      r.checkout_url?element('a',r.status==='failed'?'Retry checkout':'Continue checkout',{href:r.checkout_url,target:'_blank',rel:'noopener'}):null,
-      button('Refresh status',async()=>{await api('/payments/'+r.id+'/refresh');await render();}),
-      button('Cancel checkout',async()=>{
-        if(await confirmAction('Cancel checkout?','This will expire the provider session so it can no longer be paid.','Cancel checkout')){
-          const current=await api('/payments/'+r.id+'/cancel','POST',{});await render();
-          notice(current.status==='paid'?'PayMongo confirmed payment before cancellation; fine settlement is recorded.':'Checkout cancelled.');
-        }
-      },'secondary danger')
-    ):'—']];
+      element('a','Download receipt',{href:'/api/payments/'+r.id+'/receipt?download=1',download:'libtrack-receipt.html'})):'—']];
   let recordsPanel;
   if(isStaff()){
     const status=filterSelect('Status',[['','All'],['pending','Pending'],['paid','Paid'],['failed','Failed'],['expired','Expired']]);
@@ -1125,34 +1123,44 @@ async function payments() {
   }else recordsPanel=recordBrowser(records,[['','All payments'],['pending','Pending'],['paid','Paid'],['failed','Failed'],['expired','Expired']],
     shown=>table(cols,shown),'No payment records match this status.');
   const filterBox=box([recordsPanel]);
-  if(isStaff())return [intro(heading,'Review provider references and the current payment state. Filter by status, borrower and date; export a CSV report.'),filterBox];
+  if(isStaff())return [intro(heading,'Review payment history and simulated GCash records. Simulated payments are not verified GCash transactions and do not represent money received.'),filterBox,simulatedPaymentsPanel(demoRecords)];
   const balances=loans.filter(loan=>BigInt(loan.unpaid_fine_centavos??loan.fine_centavos)>0n);
-  return [intro(heading,localGcashDemo
-    ?'Preview a sample GCash checkout locally. It does not process a payment or change your fine balance.'
-    :'Outstanding fines are calculated by LibTrack. Payment is completed on PayMongo’s secure hosted checkout.'),
+  const disclosure=element('details',[element('summary','About simulated GCash payments'),
+    element('p','Confirming payment updates linked fines to Paid in LibTrack for this demonstration only. No GCash transaction is created, no money is transferred, and the result is not verified by GCash.')],{className:'simulation-disclosure'});
+  return [intro(heading,'Review your library fines and payment history.'),
     box([element('h2','Outstanding fines · ₱'+(Number(stats.total_fine_centavos)/100).toFixed(2)),
-      element('p','Amounts are assigned to your oldest unpaid fines. GCash checkout is limited to ₱100,000 per payment; larger balances can be paid in multiple verified transactions.'),
+      element('p','Amounts are assigned to your oldest unpaid fines.'),
       balances.length?table([['Book',item=>item.title],['Due',item=>formatDate(item.due_on)],['Fine remaining',item=>formatFine(item.unpaid_fine_centavos)]],balances):element('p','You have no unpaid fines.',{className:'empty-state'}),
-      actions(...[pay,demoPreview].filter(Boolean))]),filterBox];
+      actions(gcash),disclosure]),filterBox,simulatedPaymentsPanel(demoRecords)];
 }
-function gcashDemo() {
-  const content=element('div');
-  const dialog=openDialog('GCash demo checkout',content);
-  const showCheckout=()=>content.replaceChildren(
-    element('p','DEMO · NO PAYMENT',{className:'pill'}),
-    element('h3','Pay with GCash'),
-    element('p','Merchant: LibTrack Library'),
-    element('p','Sample amount: ₱10.00'),
-    element('p','This is a visual example only. No payment request is sent and no balance is changed.'),
-    actions(button('Preview sample confirmation',showConfirmation,'button'),button('Close',()=>dialog.close()))
-  );
-  const showConfirmation=()=>content.replaceChildren(
-    element('p','DEMO · NOT A REAL PAYMENT',{className:'pill'}),
-    element('h3','Sample checkout confirmation'),
-    element('p','This screen is only a preview. No payment was made, no receipt was created, and your fine balance is unchanged.'),
-    actions(button('Back to checkout',showCheckout),button('Close',()=>dialog.close()))
-  );
-  showCheckout();
+
+function simulatedPaymentsPanel(records){
+  const status=filterSelect('Status',[['','All Payments'],['successful','Successful'],['pending','Pending'],['failed','Failed'],['cancelled','Cancelled']]);
+  const search=field('Student or reference','simulated_payment_search','',{type:'search',required:false,placeholder:'Name or reference'});
+  const results=element('div');
+  const update=()=>{
+    const term=search.querySelector('input').value.trim().toLowerCase();
+    const filtered=records.filter(payment=>(!status.input.value||payment.status===status.input.value)
+      &&(payment.student_name.toLowerCase().includes(term)||payment.reference.toLowerCase().includes(term)));
+    results.replaceChildren(filtered.length?table([
+      ...(isStaff()?[['Student',payment=>payment.student_name]]:[]),['Reference',payment=>payment.reference],
+      ['Amount',payment=>'₱'+(Number(payment.amount_centavos)/100).toFixed(2)],
+      ['Method',payment=>payment.payment_method],['Date',payment=>formatDate(payment.created_at)],
+      ['Status',payment=>element('span',payment.status==='successful'?'Paid · simulated':payment.status[0].toUpperCase()+payment.status.slice(1),{className:'pill '+(payment.status==='successful'?'paid':payment.status)})],
+      ['Related fine / transaction',payment=>payment.related_fines.map(fine=>fine.title).join(', ')||payment.description],
+      ['Actions',payment=>actions(
+        element('a','View payment',{href:'/gcash-checkout.html?id='+payment.id,target:'_blank',rel:'noopener',className:'button secondary'}),
+        payment.status==='successful'?element('a','Download receipt',{
+          href:'/api/payments/demo/'+payment.id+'/receipt?download=1',download:'libtrack-gcash-receipt.html',className:'button secondary'
+        }):null
+      )]
+    ],filtered):element('p','No simulated GCash payments match these filters.',{className:'empty-state'}));
+  };
+  status.input.addEventListener('change',update);
+  search.querySelector('input').addEventListener('input',update);
+  update();
+  return box([element('div',[element('div',[element('h2','Simulated GCash payment history'),element('p','These records are not verified by GCash and do not represent money received.',{className:'muted'})]),status.label,search],{className:'record-tools'}),
+    results]);
 }
 async function policy() {
   const record=await api('/policy');
