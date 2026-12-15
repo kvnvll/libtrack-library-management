@@ -1085,10 +1085,11 @@ async function payments() {
   const [records,stats,loans]=await Promise.all([api('/payments'),api('/dashboard'),isStaff()?Promise.resolve([]):api('/borrowing-transactions')]);
   const heading=isStaff()?'Payment management':'Fine payments';
   const pay=isStaff()||BigInt(stats.total_fine_centavos??0)<=0n?null:button(localGcashDemo?'Preview GCash demo':'Pay outstanding fines with GCash',async()=>{
-    if(localGcashDemo){gcashDemo(stats.total_fine_centavos);return;}
+    if(localGcashDemo){gcashDemo();return;}
     const started=await api('/payments/gcash','POST',{});
     location.assign(started.checkout_url);
   },'button');
+  const demoPreview=isStaff()||localGcashDemo?null:button('Preview GCash demo (no real payment)',()=>gcashDemo());
   const cols=[['Reference',r=>r.reference],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),
     ['Amount',r=>'₱'+(Number(r.amount_centavos)/100).toFixed(2)],['Status',r=>pill(r.status)],
     ['Created',r=>formatDate(r.created_at)],['Transaction',r=>r.provider_payment_id??'—'],
@@ -1131,21 +1132,22 @@ async function payments() {
     :'Outstanding fines are calculated by LibTrack. Payment is completed on PayMongo’s secure hosted checkout.'),
     box([element('h2','Outstanding fines · ₱'+(Number(stats.total_fine_centavos)/100).toFixed(2)),
       element('p','Amounts are assigned to your oldest unpaid fines. GCash checkout is limited to ₱100,000 per payment; larger balances can be paid in multiple verified transactions.'),
-      balances.length?table([['Book',item=>item.title],['Due',item=>formatDate(item.due_on)],['Fine remaining',item=>formatFine(item.unpaid_fine_centavos)]],balances):element('p','You have no unpaid fines.',{className:'empty-state'}),pay]),filterBox];
+      balances.length?table([['Book',item=>item.title],['Due',item=>formatDate(item.due_on)],['Fine remaining',item=>formatFine(item.unpaid_fine_centavos)]],balances):element('p','You have no unpaid fines.',{className:'empty-state'}),
+      actions(...[pay,demoPreview].filter(Boolean))]),filterBox];
 }
-function gcashDemo(amountCentavos) {
+function gcashDemo() {
   const content=element('div');
   const dialog=openDialog('GCash demo checkout',content);
   const showCheckout=()=>content.replaceChildren(
-    element('p','LOCAL DEMO · NO PAYMENT',{className:'pill'}),
+    element('p','DEMO · NO PAYMENT',{className:'pill'}),
     element('h3','Pay with GCash'),
     element('p','Merchant: LibTrack Library'),
-    element('p','Amount: ₱'+(Number(amountCentavos)/100).toFixed(2)),
+    element('p','Sample amount: ₱10.00'),
     element('p','This is a visual example only. No payment request is sent and no balance is changed.'),
     actions(button('Preview sample confirmation',showConfirmation,'button'),button('Close',()=>dialog.close()))
   );
   const showConfirmation=()=>content.replaceChildren(
-    element('p','LOCAL DEMO · NOT A REAL PAYMENT',{className:'pill'}),
+    element('p','DEMO · NOT A REAL PAYMENT',{className:'pill'}),
     element('h3','Sample checkout confirmation'),
     element('p','This screen is only a preview. No payment was made, no receipt was created, and your fine balance is unchanged.'),
     actions(button('Back to checkout',showCheckout),button('Close',()=>dialog.close()))

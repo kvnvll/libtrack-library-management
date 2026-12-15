@@ -28,7 +28,7 @@ Late fines use **Manila calendar days overdue × the rate saved when the loan wa
 
 ### GCash sandbox setup
 
-On `localhost`, the Payments page provides a **Preview GCash demo** with sample checkout and confirmation screens. It does not contact PayMongo, create a payment or receipt, or change any fine balance, and it is hidden on hosted sites.
+The Payments page provides a **Preview GCash demo** with sample checkout and confirmation screens, including on hosted deployments. It is separate from the real payment button and does not contact PayMongo, create a payment or receipt, or change any fine balance. On `localhost`, the primary checkout button also opens the demo.
 
 Set `PAYMONGO_SECRET_KEY` to a PayMongo **test secret key** and `PAYMONGO_WEBHOOK_SECRET` to the signing secret for a test-mode webhook. In PayMongo Developers → Webhooks, point an endpoint at `https://<your-public-host>/api/payments/webhook` and subscribe to `checkout_session.payment.paid`. Keep both values in the host's secret environment settings; never put them in browser code. The app requests GCash-only hosted checkout, allocates the server-calculated amount against outstanding fines, and marks an allocation paid only after a signed webhook or server-side session refresh confirms a paid provider transaction with matching currency and amount. The return URL alone never settles a fine. Payment attempts are refreshed against the Checkout Session; active checkouts can be retried or explicitly cancelled. Receipts can be viewed and downloaded at `/api/payments/:id/receipt` after verification.
 
