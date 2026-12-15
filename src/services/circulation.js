@@ -28,12 +28,17 @@ export async function notifyAvailability(db,book,previousAvailable){
 }
 
 const requestDetails = 'SELECT r.*, b.title, u.name AS borrower FROM borrowing_requests r JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id';
-export const loanDetails = `SELECT l.id,r.borrower_id,b.id AS book_id,b.title,b.author,b.cover_id,u.name AS borrower,l.issued_on::text,l.due_on::text,l.returned_on::text,
- CASE WHEN l.returned_on IS NOT NULL THEN 'returned' WHEN l.due_on<${today} THEN 'overdue' ELSE 'borrowed' END AS status,
+export const loanDetails = `SELECT l.id,r.borrower_id,b.id AS book_id,b.title,b.author,b.isbn,b.cover_id,u.name AS borrower,
+ l.issued_on::text,l.due_on::text,l.returned_on::text,l.lost_on::text,
+ lost.id AS lost_book_report_id,lost.status AS lost_report_status,
+ CASE WHEN l.returned_on IS NOT NULL THEN 'returned' WHEN l.lost_on IS NOT NULL THEN 'lost'
+ WHEN lost.status IN ('pending_review','cancellation_requested') THEN 'lost_pending_review'
+ WHEN l.due_on<${today} THEN 'overdue' ELSE 'borrowed' END AS status,
  ${overdueDays} AS overdue_days, l.daily_fine_centavos,l.fine_paid_centavos::text,
  greatest(${fineAmount}-l.fine_paid_centavos,0)::text AS unpaid_fine_centavos,
  ${fineAmount}::text AS fine_centavos, l.final_fine_centavos::text
- FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id`;
+ FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id
+ JOIN users u ON u.id=r.borrower_id LEFT JOIN lost_book_reports lost ON lost.transaction_id=l.id`;
 
 export async function listCirculation(db, user, loans) {
   const base = loans ? loanDetails : requestDetails;
@@ -47,7 +52,8 @@ export function requestBook(db, userId, bookId, options={}) {
     const book = await row(client,'SELECT title,available FROM books WHERE id=$1 AND NOT archived FOR UPDATE', [bookId]);
     if (!book.available) throw new HttpError(409, 'All copies are unavailable.');
     const { rows } = await client.query(`SELECT 1 FROM borrowing_requests r LEFT JOIN borrowing_transactions l ON l.request_id=r.id
-      WHERE r.borrower_id=$1 AND r.book_id=$2 AND (r.status IN ('pending','approved') OR (l.id IS NOT NULL AND l.returned_on IS NULL))`, [userId, bookId]);
+      WHERE r.borrower_id=$1 AND r.book_id=$2 AND (r.status IN ('pending','approved') OR
+        (l.id IS NOT NULL AND l.returned_on IS NULL AND l.lost_on IS NULL))`, [userId, bookId]);
     if (rows.length) throw new HttpError(409, 'You already have an open request or loan for this book.');
     const record = await row(client, 'INSERT INTO borrowing_requests(borrower_id,book_id,pickup_on,expected_return_on) VALUES($1,$2,$3,$4) RETURNING *', [userId, bookId,options.pickup_on??null,options.expected_return_on??null]);
     await audit(client, userId, 'requested', record.id);
@@ -67,7 +73,8 @@ export function requestBooks(db,userId,bookIds,options={}){
     if(ids.length!==bookIds.length)throw new HttpError(400,'Remove duplicate books from your list.');
     const policy=await row(client,'SELECT max_loans FROM policies WHERE id=1');
     const active=await row(client,`SELECT count(*)::int AS count FROM borrowing_requests q LEFT JOIN borrowing_transactions l ON l.request_id=q.id
-      WHERE q.borrower_id=$1 AND (q.status IN('pending','approved') OR (l.id IS NOT NULL AND l.returned_on IS NULL))`,[userId]);
+      WHERE q.borrower_id=$1 AND (q.status IN('pending','approved') OR
+        (l.id IS NOT NULL AND l.returned_on IS NULL AND l.lost_on IS NULL))`,[userId]);
     if(active.count+ids.length>policy.max_loans)throw new HttpError(409,'This request exceeds your active borrowing limit.');
     const group=await row(client,'INSERT INTO borrowing_request_groups(borrower_id,pickup_on,expected_return_on) VALUES($1,$2,$3) RETURNING id',
       [userId,options.pickup_on??null,options.expected_return_on??null]);
@@ -76,7 +83,8 @@ export function requestBooks(db,userId,bookIds,options={}){
       const book=await row(client,'SELECT id,title,available FROM books WHERE id=$1 AND NOT archived FOR UPDATE',[bookId]);
       if(book.available<1)throw new HttpError(409,book.title+' is unavailable.');
       const activeRequest=await client.query(`SELECT 1 FROM borrowing_requests q LEFT JOIN borrowing_transactions l ON l.request_id=q.id
-        WHERE q.borrower_id=$1 AND q.book_id=$2 AND (q.status IN('pending','approved') OR(l.id IS NOT NULL AND l.returned_on IS NULL))`,[userId,bookId]);
+        WHERE q.borrower_id=$1 AND q.book_id=$2 AND (q.status IN('pending','approved') OR
+          (l.id IS NOT NULL AND l.returned_on IS NULL AND l.lost_on IS NULL))`,[userId,bookId]);
       if(activeRequest.rows.length)throw new HttpError(409,'You already have an open request or loan for '+book.title+'.');
       const record=await row(client,'INSERT INTO borrowing_requests(borrower_id,book_id,pickup_on,expected_return_on,request_group_id) VALUES($1,$2,$3,$4,$5) RETURNING *',
         [userId,bookId,options.pickup_on??null,options.expected_return_on??null,group.id]);
@@ -138,7 +146,7 @@ export function issueBook(db, actor, requestId) {
     if (!user.enabled) throw new HttpError(409,'Borrower account is disabled.');
     const policy = await row(client,'SELECT * FROM policies WHERE id=1');
     const { count } = await row(client,`SELECT count(*)::int AS count FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id
-      WHERE r.borrower_id=$1 AND l.returned_on IS NULL`,[request.borrower_id]);
+      WHERE r.borrower_id=$1 AND l.returned_on IS NULL AND l.lost_on IS NULL`,[request.borrower_id]);
     if (count >= policy.max_loans) throw new HttpError(409,'Borrower has reached the active loan limit.');
     const reserved = await client.query('UPDATE books SET available=available-1 WHERE id=$1 AND NOT archived AND available>0 RETURNING title,available',[request.book_id]);
     if (!reserved.rows.length) throw new HttpError(409,'All copies are unavailable.');
@@ -172,9 +180,13 @@ export function issueBook(db, actor, requestId) {
 
 export function returnBook(db, actor, id, expectedFine) {
   return transaction(db, async client => {
-    const loan = await row(client,`SELECT l.returned_on,r.book_id,r.borrower_id,l.daily_fine_centavos,${fineAmount}::text AS fine_centavos FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id
+    const loan = await row(client,`SELECT l.returned_on,l.lost_on,r.book_id,r.borrower_id,l.daily_fine_centavos,
+      (SELECT status FROM lost_book_reports WHERE transaction_id=l.id) AS lost_report_status,
+      ${fineAmount}::text AS fine_centavos FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id
       WHERE l.id=$1 FOR UPDATE OF l`,[id]);
     if (loan.returned_on) throw new HttpError(409,'This loan has already been returned.');
+    if (loan.lost_on||['pending_review','cancellation_requested','approved','reversed'].includes(loan.lost_report_status))
+      throw new HttpError(409,'Resolve the lost-book report before recording this return.');
     if (expectedFine !== undefined && expectedFine !== loan.fine_centavos) {
       throw new HttpError(409,'The fine changed. Reopen the return confirmation for the latest amount.');
     }

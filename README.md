@@ -24,7 +24,14 @@ Late fines use **Manila calendar days overdue × the rate saved when the loan wa
 - Borrower access controls, profiles and CSV circulation reports.
 - A shared notification center with personal circulation updates, staff alerts, library announcements, unread badges, and optional live popups. Each reader can mark or archive notices independently.
 - Grouped multi-title borrowing requests with pickup-date selection, optional custom return dates, librarian holiday closures and weekly operating days.
-- A GCash-inspired simulated checkout with a dedicated payment screen, unique non-payable QR reference, pending/success/failure/cancellation, retry, receipts and librarian notifications. Confirmed simulations mark linked fines Paid in LibTrack for demonstration only; no GCash transaction is verified and no money is transferred.
+- Student lost-book reports with librarian review, a separately tracked replacement fee, found-book cancellation/reversal, inventory history, and activity notifications.
+- A GCash-inspired simulated checkout with a dedicated payment screen, unique non-payable QR reference, pending/success/failure/cancellation, retry, receipts and librarian notifications. Confirmed simulations mark linked fines and approved replacement fees Paid in LibTrack for demonstration only; no GCash transaction is verified and no money is transferred.
+
+### Lost-book workflow
+
+Students can report a currently borrowed book as lost and optionally explain what happened. A report remains **Pending Review** until a librarian approves, rejects, or accepts a student cancellation request. Only librarians set replacement costs. Approval creates one separate **Lost Book Replacement Fee**; it does not add the amount to overdue fines. Students can pay that fee through the existing simulated GCash checkout, which itemizes the fee and marks it Paid only after the backend records the simulated success.
+
+An approved but unpaid fee can be reviewed if a student finds the book. The librarian can reverse the fee and, only when confirming that the copy was physically returned, restore it to available inventory and close the loan as returned. A lost copy was already removed from `available` at issuance, so approval reduces the catalog's `total` count without decrementing `available` a second time. Loan and report history remain in the database.
 
 ### GCash simulated checkout
 
@@ -123,6 +130,11 @@ All paths below start with `/api`. Protected routes use the session cookie. Brow
 | POST | /borrowing-requests/:id/cancel | Cancel own pending or approved request | `{}` | 200 cancelled request | Borrower |
 | GET | /borrowing-transactions | List loans and history | — | 200 `[{"id":1,"status":"returned"}]` | Signed in, scoped |
 | POST | /borrowing-transactions | Issue approved book | `{"request_id":25}` | 201 `{"id":21,"due_on":"2026-12-13"}` | Librarian |
+| POST | /borrowing-transactions/:id/lost-report | Report an owned active loan lost | `{"explanation":"Optional details"}` | 201 pending-review report | Borrower, scoped |
+| GET | /lost-books | List lost-book reports and related replacement fees | — | 200 scoped reports | Signed in |
+| POST | /lost-book-reports/:id/cancellation-request | Request review to cancel a pending report | `{}` | 200 cancellation-requested report | Borrower, scoped |
+| POST | /lost-book-reports/:id/recovery-request | Request review of a found book and unpaid fee | `{}` | 200 recovery-requested report | Borrower, scoped |
+| PATCH | /lost-book-reports/:id/review | Approve/reject/cancel or reverse a report; librarians set fee and recovery status | `{"decision":"approved","replacement_fee_centavos":3500}` | 200 reviewed report | Librarian |
 | GET | /returns/{id}/preview | Get a fresh fine quote for an open loan | — | 200 loan with `fine_centavos` | Librarian |
 | GET | /users/{id}/loans | Borrower loan and fine details | — | 200 scoped loan rows | Librarian |
 | POST | /returns | Record return | `{"transaction_id":21,"expected_fine_centavos":"1500"}` | 201 `{"id":21,"returned_on":"2026-12-07"}` | Librarian |
@@ -221,7 +233,7 @@ On Windows, double-click `Run-LibTrack.cmd` to start the local preview. From Pow
 
 `policies` stores `fine_enabled` and `daily_fine_centavos`. Each `borrowing_transactions` record stores its own rate plus nullable `final_overdue_days` and `final_fine_centavos`. The additive migration preserves prior users, catalog, circulation and notifications. Existing returned loans retain their historic dates and are finalized at the grandfathered zero rate.
 
-The same additive schema migration preserves historical `fine_payments` and creates separate `demo_fine_payments` and payment-to-fine reference links, `library_closures`, `library_operating_days`, and request group records. Successful simulated GCash payments update linked fine balances in the same transaction. Hosted startup applies the schema before serving requests; `npm run migrate` remains available for a manual migration. No production database was migrated during development.
+The same additive schema migration preserves historical `fine_payments` and creates separate `demo_fine_payments` and payment-to-fine reference links, lost-book reports and replacement-fee allocations, `library_closures`, `library_operating_days`, and request group records. Successful simulated GCash payments update linked fine balances and replacement-fee statuses in the same transaction. Hosted startup applies the schema before serving requests; `npm run migrate` remains available for a manual migration. No production database was migrated during development.
 
 Seed data is inserted in one transaction with a marker that makes reruns safe. Use a demo database with fictional identities. A successful seed creates the following records in a fresh database.
 

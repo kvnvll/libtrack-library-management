@@ -69,11 +69,18 @@ function detailList(payment){
   return details;
 }
 function fineSummary(payment){
-  const section=node('section',[node('h2','Related fine / transaction')],{className:'related-fines'});
+  const section=node('section',[],{className:'related-fines'});
   const fines=payment.related_fines??[];
-  section.append(fines.length
-    ?node('ul',fines.map(fine=>node('li',fine.title+' · '+amount(fine.amount_centavos))))
-    :node('p','Sample fee only; no library fine is associated with this payment.'));
+  const fees=payment.related_lost_book_fees??[];
+  if(fines.length){
+    section.append(node('h2','Related fines'),node('ul',fines.map(fine=>node('li',fine.title+' · '+amount(fine.amount_centavos)))));
+  }
+  if(fees.length){
+    section.append(node('h2','Lost Book Replacement Fee'),node('ul',fees.map(fee=>node('li',fee.title+' · '+amount(fee.amount_centavos)))));
+  }
+  if(!fines.length&&!fees.length){
+    section.append(node('h2','Related fee'),node('p','Sample fee only; no library fine is associated with this payment.'));
+  }
   return section;
 }
 function notice(){
@@ -118,7 +125,7 @@ function renderPending(payment,allowActions){
     ],{className:'payment-card payment-details payment-controls'});
     content.push(controls);
     const terms=node('details',[node('summary','How this payment works'),
-      node('p','Confirming simulates a successful payment and marks linked fines Paid in LibTrack for academic presentation only. It does not create a GCash transaction, transfer money, or represent a GCash-verified payment.')],
+      node('p','Confirming simulates a successful payment and marks linked fines and Lost Book Replacement Fees Paid in LibTrack for academic presentation only. It does not create a GCash transaction, transfer money, or represent a GCash-verified payment.')],
     {className:'simulation-disclosure'});
     content.push(terms);
     const startedAt=payment.attempt_count>1?payment.updated_at:payment.created_at;
@@ -149,7 +156,7 @@ function renderState(payment,status,allowActions=false){
   if(success){
     card.append(node('p','GCASH PAYMENT CONFIRMATION',{className:'eyebrow'}),
       node('h2','Payment Successful'),
-      node('p','This simulated payment marks linked fines Paid in LibTrack for academic presentation only. No GCash transaction was verified and no money was transferred.'));
+    node('p','This simulated payment records linked fines and replacement fees as Paid in LibTrack for academic presentation only. No GCash transaction was verified and no money was transferred.'));
     const receipt=node('div',[
       row('Amount',amount(payment.amount_centavos)),
       row('Student',payment.student_name),

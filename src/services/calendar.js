@@ -80,7 +80,8 @@ export async function calendarEvents(db,user,start,end,fetcher=fetch){
       AND ($1='librarian' OR r.borrower_id=$4) ORDER BY r.pickup_on,r.id`,[user.role,start,end,user.id]),
     db.query(`SELECT l.id,l.due_on::text,b.title,CASE WHEN $1='librarian' THEN u.name ELSE NULL END AS borrower
       FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id
-      WHERE l.due_on >= $2 AND l.due_on < $3 AND l.returned_on IS NULL AND ($1='librarian' OR r.borrower_id=$4)
+      WHERE l.due_on >= $2 AND l.due_on < $3 AND l.returned_on IS NULL AND l.lost_on IS NULL
+      AND ($1='librarian' OR r.borrower_id=$4)
       ORDER BY l.due_on,l.id`,[user.role,start,end,user.id])
   ]);
   const closureByDate=new Map(closures.rows.map(item=>[item.closed_on,item]));

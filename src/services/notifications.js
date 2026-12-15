@@ -7,7 +7,7 @@ export async function generateReminders(db, emailConfigured) {
     SELECT l.id,CASE WHEN l.due_on<${today} THEN 'overdue' ELSE 'due_soon' END,
       CASE WHEN $1::boolean AND u.email NOT LIKE '%.invalid' THEN 'pending' ELSE 'unconfigured' END
     FROM borrowing_transactions l JOIN borrowing_requests r ON r.id=l.request_id JOIN users u ON u.id=r.borrower_id
-    WHERE l.returned_on IS NULL AND l.due_on<=${today}+1
+    WHERE l.returned_on IS NULL AND l.lost_on IS NULL AND l.due_on<=${today}+1
     ORDER BY l.id
     FOR UPDATE OF l
     ON CONFLICT(transaction_id,kind) DO NOTHING RETURNING id`,[emailConfigured])).rows.length;
@@ -25,7 +25,7 @@ export async function generateReminders(db, emailConfigured) {
     SELECT 'librarian','loan_overdue','Book overdue',b.title || ' is overdue and has not been returned.','loans',l.id
     FROM notifications n JOIN borrowing_transactions l ON l.id=n.transaction_id
     JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id
-    WHERE n.kind='overdue' AND l.returned_on IS NULL
+    WHERE n.kind='overdue' AND l.returned_on IS NULL AND l.lost_on IS NULL
     ON CONFLICT DO NOTHING`);
   return created;
 }
@@ -43,14 +43,14 @@ async function deliver(db, { key, from, fetcher }) {
     await db.query(`UPDATE notifications SET email_first_attempt=coalesce(email_first_attempt,now())
       WHERE id=$1 AND email_status IN ('pending','unconfigured')`,[item.id]);
     const sent = await transaction(db, async client => {
-      const loan = (await client.query(`SELECT l.returned_on,l.due_on::text,b.title,u.email,u.enabled,coalesce(p.email,true) AS email_enabled,
+      const loan = (await client.query(`SELECT l.returned_on,l.lost_on,l.due_on::text,b.title,u.email,u.enabled,coalesce(p.email,true) AS email_enabled,
         l.due_on BETWEEN ${today} AND ${today}+1 AS due_soon FROM borrowing_transactions l
         JOIN borrowing_requests r ON r.id=l.request_id JOIN books b ON b.id=r.book_id JOIN users u ON u.id=r.borrower_id
         LEFT JOIN notification_preferences p ON p.user_id=u.id
         WHERE l.id=$1 FOR UPDATE OF l`,[item.transaction_id])).rows[0];
       const notice = (await client.query("SELECT kind FROM notifications WHERE id=$1 AND email_status IN ('pending','unconfigured') FOR UPDATE",[item.id])).rows[0];
       if (!notice) return false;
-      if (loan.returned_on || !loan.enabled || !loan.email_enabled || loan.email.endsWith('.invalid') || (notice.kind === 'due_soon' && !loan.due_soon)) {
+      if (loan.returned_on || loan.lost_on || !loan.enabled || !loan.email_enabled || loan.email.endsWith('.invalid') || (notice.kind === 'due_soon' && !loan.due_soon)) {
         await client.query("UPDATE notifications SET email_status='skipped' WHERE id=$1",[item.id]);
         return false;
       }

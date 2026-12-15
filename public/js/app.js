@@ -142,7 +142,8 @@ function table(columns, records) {
   return wrapper;
 }
 const actions=(...items)=>element('div',items,{className:'actions'});
-const pill=status=>element('span',status.replaceAll('_',' '),{className:'pill '+status});
+const statusLabels={lost_pending_review:'Lost – Pending Review',reversal_requested:'Recovery Review Requested'};
+const pill=status=>element('span',statusLabels[status]??status.replaceAll('_',' '),{className:'pill '+status});
 const intro=(title,description)=>element('div',[element('h1',title),element('p',description)],{className:'intro'});
 const dateFormat=new Intl.DateTimeFormat('en-PH',{day:'numeric',month:'short',year:'numeric',timeZone:'Asia/Manila'});
 const formatDate=value=>value?dateFormat.format(new Date(value)):'—';
@@ -465,8 +466,10 @@ async function markAll(){
   await refreshUnread();
 }
 async function dashboard() {
-  const [stats,loans,books]=await Promise.all([api('/dashboard'),api('/borrowing-transactions'),api('/books')]);
-  const active=loans.filter(loan=>loan.status!=='returned').sort((a,b)=>a.due_on.localeCompare(b.due_on));
+  const [stats,loans,books,lostReports]=await Promise.all([
+    api('/dashboard'),api('/borrowing-transactions'),api('/books'),api('/lost-books')
+  ]);
+  const active=loans.filter(loan=>!['returned','lost'].includes(loan.status)).sort((a,b)=>a.due_on.localeCompare(b.due_on));
   const staff=isStaff();
   const returned=loans.filter(loan=>loan.returned_on).length;
   const recentBooks=[...books].sort((a,b)=>b.id-a.id).slice(0,4);
@@ -500,6 +503,7 @@ async function dashboard() {
       element('strong',formatFine(staff?stats.total_fine_centavos:stats.active_fine_centavos))]),
       element('p',stats.overdue_with_fines+' overdue loans with fines · '+formatFine(stats.active_fine_centavos)+' on open loans'),
       element('a','View loan fines',{href:'#loans'})]),
+    staff?lostBookManagement(lostReports):studentLostBookFees(lostReports),
     staff?element('div',[weeklyActivity(loans),rankedBooks(loans)],{className:'dashboard-grid'}):null,
     box([element('div',[element('div',[element('h2',staff?'Overdue and upcoming':'Your borrowed books'),element('p','Earliest due dates first.',{className:'muted'})]),
       element('a',staff?'View all loans →':'Borrowing history →',{href:'#loans'})],{className:'panel-heading'}),
@@ -643,7 +647,7 @@ function editor(categories,record) {
   const select=element('select',categories.map(category=>element('option',category.name,{value:category.id,selected:category.id===category_id})),{name:'category_id',required:true});
   const edit=form([field('Title','title',title,{maxLength:200}),field('Author','author',author,{maxLength:200}),
     field('ISBN','isbn',isbn??'',{required:false,maxLength:24}),field('Publication','publisher',publisher,{required:false,maxLength:200}),
-    element('label',['Category',select]),field('Total copies','total',total,{type:'number',min:1,max:1000}),
+    element('label',['Category',select]),field('Total copies','total',total,{type:'number',min:record?0:1,max:1000}),
     field('Open Library cover ID','cover_id',cover_id??'',{type:'number',min:1,required:false})],
     id?'Save changes':'Add book',async data=>{
       await api('/books'+(id?'/'+id:''),id?'PUT':'POST',{...data,category_id:Number(data.category_id),total:Number(data.total),isbn:data.isbn||null,cover_id:Number(data.cover_id)||null});
@@ -890,6 +894,148 @@ const finePolicyText = policy => policy.fine_enabled
   ? formatFine(policy.daily_fine_centavos)+' per overdue day for newly issued loans.'
   : 'Late fines are disabled for newly issued loans.';
 
+function lostBookStatus(report){
+  if(report.status==='approved')return report.fee_status==='paid'?'Paid':'Approved – Unpaid';
+  return ({pending_review:'Pending Review',cancellation_requested:'Cancellation Requested',
+    reversal_requested:'Recovery Review Requested',
+    rejected:'Rejected',cancelled:'Cancelled',reversed:'Reversed'})[report.status]??report.status;
+}
+
+async function startGcashCheckout(){
+  const started=await api('/payments/demo','POST',{});
+  location.assign(started.checkout_url);
+}
+
+function reportLostLoan(loan){
+  const confirmation=element('input','',{type:'checkbox',name:'confirm_lost',required:true});
+  const reportForm=form([
+    element('p','Report '+loan.title+' as lost? A librarian will review the report before any replacement fee is assigned.'),
+    field('Explanation (optional)','explanation','',{required:false,maxLength:1000}),
+    element('label',[confirmation,' I confirm that this book is lost.'])
+  ],'Submit report',async(data)=>{
+    if(data.confirm_lost!=='on')throw new Error('Confirm that the book is lost before submitting.');
+    await api('/borrowing-transactions/'+loan.id+'/lost-report','POST',{explanation:data.explanation??''});
+    dialog.close();
+    await render();
+    notice('Lost-book report submitted for librarian review.');
+  });
+  const dialog=openDialog('Report lost book',[reportForm,button('Cancel',()=>dialog.close(),'secondary')]);
+  confirmation.focus();
+}
+
+async function requestLostReportCancellation(report){
+  if(!await confirmAction('Request report cancellation?',
+    'Ask the librarian to review whether '+report.title+' has been found. The report remains pending until reviewed.','Request review'))return;
+  await api('/lost-book-reports/'+report.id+'/cancellation-request','POST',{});
+  await render();
+  notice('Cancellation request sent to the librarian.');
+}
+
+async function requestLostBookRecovery(report){
+  if(!await confirmAction('Report book found?',
+    'Ask the librarian to review the recovered copy and replacement fee. The fee will not be included in a new checkout while this review is pending.',
+    'Request review'))return;
+  await api('/lost-book-reports/'+report.id+'/recovery-request','POST',{});
+  await render();
+  notice('Recovery review request sent to the librarian.');
+}
+
+function reviewLostBook(report){
+  const options=report.status==='approved'
+    ?[['reversed','Reverse replacement fee']]
+    :report.status==='reversal_requested'
+      ?[['reversed','Reverse replacement fee'],['retain_fee','Keep replacement fee due']]
+    :[['approved','Approve and set replacement fee'],['rejected','Reject report'],
+      ...(report.status==='cancellation_requested'?[['cancelled','Approve cancellation request']]:[])];
+  const decision=element('select',options.map(([value,label])=>element('option',label,{value})),{name:'decision'});
+  const cost=field('Replacement fee (PHP)','replacement_fee_php','',
+    {type:'number',step:'0.01',min:'0.01',max:'1000000',required:false});
+  const note=field('Administrative notes (optional)','notes','',{required:false,maxLength:2000});
+  const recovered=element('input','',{type:'checkbox',name:'book_recovered'});
+  const recoveredLabel=element('label',[recovered,' I confirm the recovered copy was physically returned to the library.']);
+  const updateFields=()=>{
+    cost.hidden=decision.value!=='approved';
+    recoveredLabel.hidden=decision.value!=='reversed';
+  };
+  decision.addEventListener('change',updateFields);
+  const reviewForm=form([
+    element('p',report.student_name+' · '+report.title),
+    element('label',['Decision',decision]),cost,note,recoveredLabel
+  ],'Save review',async(data)=>{
+    const body={decision:data.decision,notes:data.notes??''};
+    if(data.decision==='approved'){
+      const amount=Number(data.replacement_fee_php);
+      const cents=Math.round(amount*100);
+      if(!Number.isSafeInteger(cents)||cents<1||cents>100000000)
+        throw new Error('Enter a replacement fee from ₱0.01 to ₱1,000,000.00.');
+      body.replacement_fee_centavos=cents;
+    }
+    if(data.book_recovered==='on')body.book_recovered=true;
+    await api('/lost-book-reports/'+report.id+'/review','PATCH',body);
+    dialog.close();
+    await render();
+    notice(data.decision==='approved'?'Report approved and replacement fee recorded.':'Lost-book review saved.');
+  });
+  const dialog=openDialog('Review lost-book report',[reviewForm,button('Cancel',()=>dialog.close(),'secondary')]);
+  updateFields();
+  decision.focus();
+}
+
+function studentLostBookFees(reports){
+  const outstanding=reports.reduce((total,report)=>total+(report.fee_status==='due'?BigInt(report.replacement_fee_centavos):0n),0n);
+  const rows=reports.map(report=>[
+    report.title,report.replacement_fee_centavos?formatFine(report.replacement_fee_centavos):'Not set',
+    element('span',lostBookStatus(report),{className:'pill '+(report.fee_status==='paid'?'paid':report.status)}),
+    formatDate(report.reported_at),
+    report.administrative_notes||(['pending_review','cancellation_requested'].includes(report.status)?'Awaiting librarian review':'—'),
+    report.fee_status==='due'&&report.status==='approved'?actions(
+      button('Pay with GCash',startGcashCheckout),
+      button('Report book found',()=>requestLostBookRecovery(report),'secondary')
+    ):
+      report.status==='reversal_requested'?'Recovery review pending':
+      report.fee_status==='paid'?element('a','View receipt',{
+        href:'/api/payments/demo/'+report.payment_id+'/receipt?download=1',
+        download:'libtrack-replacement-receipt.html',className:'button secondary'
+      }):report.status==='pending_review'?button('Request cancellation review',
+        ()=>requestLostReportCancellation(report),'secondary'):
+        report.status==='cancellation_requested'?'Cancellation review pending':'—'
+  ]);
+  return box([element('div',[element('h2','Lost Book Fees'),
+      element('p','Outstanding replacement fees · '+formatFine(outstanding),{className:'muted'})],{className:'panel-heading'}),
+    reports.length?table([
+      ['Book',row=>row[0]],['Replacement fee',row=>row[1]],['Payment status',row=>row[2]],
+      ['Date reported',row=>row[3]],['Librarian decision',row=>row[4]],['Actions',row=>row[5]]
+    ],rows):element('p','You have no lost-book reports or replacement fees.',{className:'empty-state'})]);
+}
+
+function lostBookManagement(reports){
+  const filter=filterSelect('Review status',[['','All reports'],['pending_review','Pending review'],
+    ['cancellation_requested','Cancellation requested'],['reversal_requested','Recovery review requested'],
+    ['approved','Approved'],['paid','Paid'],
+    ['rejected','Rejected'],['cancelled','Cancelled'],['reversed','Reversed']]);
+  const results=element('div');
+  const update=()=>{
+    const shown=reports.filter(report=>!filter.input.value||
+      (filter.input.value==='paid'?report.fee_status==='paid':report.status===filter.input.value));
+    results.replaceChildren(shown.length?table([
+      ['Student',report=>report.student_name],['Book',report=>report.title+' · '+report.author],
+      ['ISBN',report=>report.isbn||'—'],['Borrowed',report=>formatDate(report.issued_on)],
+      ['Original due date',report=>formatDate(report.due_on)],['Reported lost',report=>formatDate(report.reported_at)],
+      ['Replacement cost',report=>report.replacement_fee_centavos?formatFine(report.replacement_fee_centavos):'—'],
+      ['Review status',report=>element('span',lostBookStatus(report),{className:'pill '+report.status})],
+      ['Administrative notes',report=>report.administrative_notes||'—'],
+      ['Actions',report=>['pending_review','cancellation_requested','reversal_requested'].includes(report.status)
+        ?button('Review report',()=>reviewLostBook(report))
+        :report.status==='approved'&&report.fee_status==='due'
+          ?button('Review / reverse fee',()=>reviewLostBook(report),'secondary')
+          :'—']
+    ],shown):element('p','No lost-book reports match this filter.',{className:'empty-state'}));
+  };
+  filter.input.addEventListener('change',update);
+  update();
+  return box([element('div',[element('div',[element('h2','Lost Books'),element('p','Review student reports, set replacement fees, and resolve found-copy requests.',{className:'muted'})]),filter.label],{className:'record-tools'}),results]);
+}
+
 function loanTable(records,staffActions=false) {
   const fineState=r=>{
     const remaining=BigInt(r.unpaid_fine_centavos??r.fine_centavos??0);
@@ -900,7 +1046,7 @@ function loanTable(records,staffActions=false) {
     ['Returned',r=>formatDate(r.returned_on)],['Status',r=>pill(r.status)],['Late days',r=>r.overdue_days],
     ['Daily fine',r=>formatFine(r.daily_fine_centavos)],
     ['Fine outstanding',r=>element('span',[formatFine(r.unpaid_fine_centavos??r.fine_centavos),element('small',fineState(r),{className:'muted'})])]];
-  if(staffActions)cols.push(['Actions',r=>r.returned_on?'—':button('Record return',async()=>{
+  if(staffActions)cols.push(['Actions',r=>r.returned_on||r.status==='lost'||r.status==='lost_pending_review'?'—':button('Record return',async()=>{
     const quote=await api('/returns/'+r.id+'/preview');
     const message='Confirm the return of '+r.title+'. '+quote.overdue_days+' overdue days × '+formatFine(quote.daily_fine_centavos)+' per day. Final late fine: '+formatFine(quote.fine_centavos)+'.';
     if(await confirmAction('Record return?',message,'Record return')){
@@ -909,16 +1055,20 @@ function loanTable(records,staffActions=false) {
       notice('Return recorded. Final fine: '+formatFine(result.final_fine_centavos)+'.');
     }
   },'secondary return-loan')]);
+  else if(!isStaff())cols.push(['Actions',r=>r.lost_book_report_id||!['borrowed','overdue'].includes(r.status)?'—':
+    button('Report Lost Book',()=>reportLostLoan(r),'secondary')]);
   return table(cols,records);
 }
 async function loans() {
   const records=await api('/borrowing-transactions');
-  const [policy,stats]=await Promise.all([api('/policy'),api('/dashboard')]);
+  const [policy,stats,lostReports]=await Promise.all([api('/policy'),api('/dashboard'),api('/lost-books')]);
   return [intro('Loans and returns','Due dates and overdue days use Asia/Manila calendar dates.'),
+    isStaff()?lostBookManagement(lostReports):studentLostBookFees(lostReports),
     box([element('h2','Current late fines · '+formatFine(stats.active_fine_centavos)),
       element('p',finePolicyText(policy)+' Each loan keeps the daily rate set when it was issued.'),
       element('p','Late fine = overdue days × daily fine. Returned loans show the final amount.',{className:'muted'})]),
-    recordBrowser(records,[['','All loans'],['borrowed','On loan'],['overdue','Overdue'],['returned','Returned']],
+    recordBrowser(records,[['','All loans'],['borrowed','On loan'],['overdue','Overdue'],
+      ['lost_pending_review','Lost · Pending Review'],['lost','Lost'],['returned','Returned']],
       shown=>loanTable(shown,isStaff()),'No loans match this status.')];
 }
 async function notifications() {
@@ -934,6 +1084,10 @@ async function notifications() {
     ['returned','Returns'],['new_book','New books'],['availability','Availability'],['due_soon','Due soon'],['overdue','Overdue'],
     ['pickup_reminder','Scheduled pickup'],['payment_pending','Payment pending'],['payment_paid','Payment successful'],['payment_failed','Payment failed'],
     ['demo_payment_pending','Simulated payment pending'],['demo_payment_successful','Simulated payment successful'],['demo_payment_failed','Simulated payment failed'],['demo_payment_cancelled','Simulated payment cancelled'],
+    ['lost_book_reported','Lost-book reports'],['lost_book_cancellation_requested','Lost-book cancellation requests'],
+    ['lost_book_approved','Lost-book approvals'],['lost_book_rejected','Lost-book rejections'],
+    ['lost_book_cancelled','Lost-book cancellations'],['lost_book_recovery_requested','Recovered-book reviews'],
+    ['lost_book_recovery_declined','Replacement fee remains due'],['lost_book_reversed','Replacement fee reversals'],
     ['rescheduled','Schedule changes'],['loan_overdue','Overdue monitoring'],['registration','New students'],['announcement','Announcements'],['policy','Policy'],['account','Account'],
     ['stock_low','Low stock'],['stock_unavailable','Unavailable stock'],['fulfillment_blocked','Blocked requests'],['email_failure','Email failures']]);
   const search=field('Search notifications','search','',{type:'search',required:false,maxLength:100});
@@ -1089,15 +1243,12 @@ async function reports() {
   return [intro('Circulation report','Review active and historical loans or export the report as CSV.'),exportLink,box(loanTable(await api('/reports/circulation')))];
 }
 async function payments() {
-  const [records,stats,loans,demoRecords]=await Promise.all([
+  const [records,stats,loans,demoRecords,lostReports]=await Promise.all([
     api('/payments'),api('/dashboard'),isStaff()?Promise.resolve([]):api('/borrowing-transactions'),
-    api('/payments/demo')
+    api('/payments/demo'),api('/lost-books')
   ]);
   const heading=isStaff()?'Payment management':'Fine payments';
-  const gcash=isStaff()?null:button('Pay with GCash',async()=>{
-    const started=await api('/payments/demo','POST',{});
-    location.assign(started.checkout_url);
-  });
+  const gcash=isStaff()?null:button('Pay with GCash',startGcashCheckout);
   const cols=[['Reference',r=>r.reference],...(isStaff()?[['Borrower',r=>r.borrower]]:[]),
     ['Amount',r=>'₱'+(Number(r.amount_centavos)/100).toFixed(2)],['Status',r=>pill(r.status)],
     ['Created',r=>formatDate(r.created_at)],['Transaction',r=>r.provider_payment_id??'—'],
@@ -1126,12 +1277,12 @@ async function payments() {
   if(isStaff())return [intro(heading,'Review payment history and simulated GCash records. Simulated payments are not verified GCash transactions and do not represent money received.'),filterBox,simulatedPaymentsPanel(demoRecords)];
   const balances=loans.filter(loan=>BigInt(loan.unpaid_fine_centavos??loan.fine_centavos)>0n);
   const disclosure=element('details',[element('summary','About simulated GCash payments'),
-    element('p','Confirming payment updates linked fines to Paid in LibTrack for this demonstration only. No GCash transaction is created, no money is transferred, and the result is not verified by GCash.')],{className:'simulation-disclosure'});
+    element('p','Confirming payment updates linked fines and approved replacement fees to Paid in LibTrack for this demonstration only. No GCash transaction is created, no money is transferred, and the result is not verified by GCash.')],{className:'simulation-disclosure'});
   return [intro(heading,'Review your library fines and payment history.'),
     box([element('h2','Outstanding fines · ₱'+(Number(stats.total_fine_centavos)/100).toFixed(2)),
       element('p','Amounts are assigned to your oldest unpaid fines.'),
       balances.length?table([['Book',item=>item.title],['Due',item=>formatDate(item.due_on)],['Fine remaining',item=>formatFine(item.unpaid_fine_centavos)]],balances):element('p','You have no unpaid fines.',{className:'empty-state'}),
-      actions(gcash),disclosure]),filterBox,simulatedPaymentsPanel(demoRecords)];
+      actions(gcash),disclosure]),studentLostBookFees(lostReports),filterBox,simulatedPaymentsPanel(demoRecords)];
 }
 
 function simulatedPaymentsPanel(records){
@@ -1145,9 +1296,12 @@ function simulatedPaymentsPanel(records){
     results.replaceChildren(filtered.length?table([
       ...(isStaff()?[['Student',payment=>payment.student_name]]:[]),['Reference',payment=>payment.reference],
       ['Amount',payment=>'₱'+(Number(payment.amount_centavos)/100).toFixed(2)],
-      ['Method',payment=>payment.payment_method],['Date',payment=>formatDate(payment.created_at)],
+      ['Method',payment=>payment.payment_method],['Payment date',payment=>formatDate(payment.paid_at??payment.created_at)],
       ['Status',payment=>element('span',payment.status==='successful'?'Paid · simulated':payment.status[0].toUpperCase()+payment.status.slice(1),{className:'pill '+(payment.status==='successful'?'paid':payment.status)})],
-      ['Related fine / transaction',payment=>payment.related_fines.map(fine=>fine.title).join(', ')||payment.description],
+      ['Related fine / transaction',payment=>[
+        ...payment.related_fines.map(fine=>fine.title),
+        ...payment.related_lost_book_fees.map(fee=>'Lost Book Replacement Fee: '+fee.title)
+      ].join(', ')||payment.description],
       ['Actions',payment=>actions(
         element('a','View payment',{href:'/gcash-checkout.html?id='+payment.id,target:'_blank',rel:'noopener',className:'button secondary'}),
         payment.status==='successful'?element('a','Download receipt',{

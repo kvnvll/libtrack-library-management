@@ -12,9 +12,16 @@ CREATE TABLE IF NOT EXISTS categories (id integer GENERATED ALWAYS AS IDENTITY P
 CREATE TABLE IF NOT EXISTS books (
  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, category_id integer NOT NULL REFERENCES categories(id),
  title text NOT NULL, author text NOT NULL, isbn text UNIQUE, publisher text NOT NULL DEFAULT '',
- cover_id integer, total integer NOT NULL CHECK(total > 0), available integer NOT NULL CHECK(available BETWEEN 0 AND total),
+ cover_id integer, total integer NOT NULL CONSTRAINT books_total_nonnegative_check CHECK(total >= 0),
+ available integer NOT NULL CHECK(available BETWEEN 0 AND total),
  archived boolean NOT NULL DEFAULT false
 );
+ALTER TABLE books DROP CONSTRAINT IF EXISTS books_total_check;
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='books'::regclass AND conname='books_total_nonnegative_check') THEN
+  ALTER TABLE books ADD CONSTRAINT books_total_nonnegative_check CHECK(total >= 0);
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS active_covers ON books(cover_id) WHERE NOT archived AND cover_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS policies (
  id integer PRIMARY KEY CHECK(id=1), loan_days integer NOT NULL CHECK(loan_days BETWEEN 1 AND 90),
@@ -48,11 +55,44 @@ CREATE TABLE IF NOT EXISTS borrowing_transactions (
 ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS daily_fine_centavos integer NOT NULL DEFAULT 0 CHECK(daily_fine_centavos BETWEEN 0 AND 1000000);
 ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS final_overdue_days integer CHECK(final_overdue_days >= 0);
 ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS final_fine_centavos bigint CHECK(final_fine_centavos >= 0);
+ALTER TABLE borrowing_transactions ADD COLUMN IF NOT EXISTS lost_on date CHECK(lost_on>=issued_on);
 UPDATE borrowing_transactions
  SET final_overdue_days=greatest(returned_on-due_on,0),
      final_fine_centavos=greatest(returned_on-due_on,0)::bigint*daily_fine_centavos
  WHERE returned_on IS NOT NULL AND final_fine_centavos IS NULL;
 CREATE INDEX IF NOT EXISTS active_due ON borrowing_transactions(due_on) WHERE returned_on IS NULL;
+CREATE INDEX IF NOT EXISTS active_due_not_lost ON borrowing_transactions(due_on)
+ WHERE returned_on IS NULL AND lost_on IS NULL;
+CREATE TABLE IF NOT EXISTS lost_book_reports (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ transaction_id integer NOT NULL UNIQUE REFERENCES borrowing_transactions(id),
+ borrower_id integer NOT NULL REFERENCES users(id),
+ status text NOT NULL DEFAULT 'pending_review'
+  CHECK(status IN ('pending_review','cancellation_requested','reversal_requested','approved','rejected','cancelled','reversed')),
+ explanation text NOT NULL DEFAULT '' CHECK(length(explanation)<=1000),
+ reported_at timestamptz NOT NULL DEFAULT now(),
+ cancellation_requested_at timestamptz,
+ recovery_requested_at timestamptz,
+ reviewed_by integer REFERENCES users(id),
+ reviewed_at timestamptz,
+ administrative_notes text NOT NULL DEFAULT '' CHECK(length(administrative_notes)<=2000),
+ book_recovered boolean NOT NULL DEFAULT false
+);
+ALTER TABLE lost_book_reports ADD COLUMN IF NOT EXISTS recovery_requested_at timestamptz;
+DO $$ BEGIN
+ IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='lost_book_reports'::regclass
+   AND conname='lost_book_reports_status_check'
+   AND position('reversal_requested' in pg_get_constraintdef(oid))=0) THEN
+  ALTER TABLE lost_book_reports DROP CONSTRAINT lost_book_reports_status_check;
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='lost_book_reports'::regclass
+   AND conname='lost_book_reports_status_check') THEN
+  ALTER TABLE lost_book_reports ADD CONSTRAINT lost_book_reports_status_check
+   CHECK(status IN ('pending_review','cancellation_requested','reversal_requested','approved','rejected','cancelled','reversed'));
+ END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS lost_book_reports_review
+ ON lost_book_reports(status,reported_at DESC);
 CREATE TABLE IF NOT EXISTS notifications (
  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, transaction_id integer NOT NULL REFERENCES borrowing_transactions(id),
  kind text NOT NULL CHECK(kind IN ('due_soon','overdue')), created_at timestamptz NOT NULL DEFAULT now(),
@@ -223,6 +263,27 @@ CREATE TABLE IF NOT EXISTS demo_fine_payment_links (
  fine_amount_centavos bigint NOT NULL CHECK(fine_amount_centavos>0),
  PRIMARY KEY(demo_payment_id,transaction_id)
 );
+CREATE TABLE IF NOT EXISTS lost_book_fees (
+ id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ report_id integer NOT NULL UNIQUE REFERENCES lost_book_reports(id),
+ borrower_id integer NOT NULL REFERENCES users(id),
+ amount_centavos bigint NOT NULL CHECK(amount_centavos>0),
+ status text NOT NULL DEFAULT 'due' CHECK(status IN ('due','paid','reversed')),
+ created_by integer NOT NULL REFERENCES users(id),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ paid_at timestamptz,
+ payment_id integer REFERENCES demo_fine_payments(id),
+ reversed_at timestamptz,
+ reversed_by integer REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS lost_book_fees_borrower
+ ON lost_book_fees(borrower_id,status,created_at DESC);
+CREATE TABLE IF NOT EXISTS demo_lost_book_payment_links (
+ demo_payment_id integer NOT NULL REFERENCES demo_fine_payments(id) ON DELETE CASCADE,
+ lost_book_fee_id integer NOT NULL REFERENCES lost_book_fees(id),
+ fee_amount_centavos bigint NOT NULL CHECK(fee_amount_centavos>0),
+ PRIMARY KEY(demo_payment_id,lost_book_fee_id)
+);
 ALTER TABLE borrowing_request_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE library_closures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE library_operating_days ENABLE ROW LEVEL SECURITY;
@@ -233,3 +294,6 @@ ALTER TABLE fine_payment_allocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE payment_webhook_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE demo_fine_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE demo_fine_payment_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lost_book_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lost_book_fees ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_lost_book_payment_links ENABLE ROW LEVEL SECURITY;

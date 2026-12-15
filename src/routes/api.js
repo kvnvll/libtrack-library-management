@@ -10,6 +10,8 @@ import { transaction } from '../db/index.js';
 import { listPayments, paymentReceipt } from '../services/payments.js';
 import { cancelDemoPayment, createDemoFinePayment, demoPaymentReceipt, generateDemoPaymentQr, getDemoFinePayment,
   listDemoFinePayments, retryDemoPayment, simulateDemoPayment } from '../services/demo-payments.js';
+import { listLostBookReports, reportLostBook, requestLostBookCancellation, requestLostBookRecovery,
+  reviewLostBookReport } from '../services/lost-books.js';
 import { HttpError, row } from '../utils/errors.js';
 import { authenticate, requireRole, identity, hashPassword, checkPassword, startSession, digest, sessionToken, cookieOptions } from '../services/auth.js';
 import { audit, cancelOwnRequest, issueBook, listCirculation, loanDetails, notifyAvailability, requestBook, requestBooks, returnBook, reviewRequest, today } from '../services/circulation.js';
@@ -21,6 +23,14 @@ const email = z.string().trim().pipe(z.email().max(254)).transform(value => valu
 const password = z.string().min(12).max(128);
 const passwordChange = z.object({current_password:z.string().min(1).max(128),new_password:password}).strict();
 const demoOutcome = z.object({outcome:z.enum(['successful','failed'])}).strict();
+const lostReportInput = z.object({explanation:z.string().trim().max(1000).optional()}).strict();
+const lostReviewInput = z.object({
+  decision:z.enum(['approved','rejected','cancelled','retain_fee','reversed']),
+  replacement_fee_centavos:z.number().int().min(1).max(100000000).optional(),
+  notes:z.string().trim().max(2000).optional(),
+  book_recovered:z.boolean().optional()
+}).strict().refine(data=>data.decision!=='approved'||data.replacement_fee_centavos!==undefined,
+  'Set the replacement fee when approving a report.');
 const id = z.number().int().min(1).max(2147483647);
 const pathId = request => id.parse(Number(request.params.id));
 const isbn = z.string().trim().transform(value=>value.replace(/[ -]/g,'').toUpperCase()).pipe(z.string().regex(/^(?:\d{9}[\dX]|\d{13})$/,'Enter a 10- or 13-character ISBN.'));
@@ -31,6 +41,7 @@ const profileUpdate = z.object({ name:text(100).optional(), email:email.optional
   .refine(data=>data.name!==undefined || data.email!==undefined,'Provide a name or email to update.');
 const book = z.object({title:text(200),author:text(200),category_id:id,total:z.number().int().min(1).max(1000),
   isbn:isbn.nullable(),publisher:z.string().trim().max(200),cover_id:id.nullable()}).strict();
+const bookUpdate = book.extend({total:z.number().int().min(0).max(1000)});
 const librarian = requireRole('librarian');
 const borrower = requireRole('borrower');
 const catalog = `SELECT b.*,c.name AS category FROM books b JOIN categories c ON c.id=b.category_id`;
@@ -112,7 +123,8 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const payment=await demoPaymentReceipt(db,pathId(req),req.user);
     if(req.query.download==='1')res.set('Content-Disposition','attachment; filename=libtrack-'+payment.receipt_number+'.html');
     const fines=(payment.related_fines??[]).map(item=>'<li>'+escapeHtml(item.title)+' — ₱'+(Number(item.amount_centavos)/100).toFixed(2)+'</li>').join('');
-    res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GCash payment receipt</title><body><main><p><strong>LIBTRACK · SIMULATED PAYMENT</strong></p><h1>GCash payment receipt</h1><p>This is a simulated payment record. Linked fines are marked Paid in LibTrack for academic presentation only. No GCash transaction was verified and no money was transferred.</p><hr><p>Receipt: ${escapeHtml(payment.receipt_number)}</p><p>Student: ${escapeHtml(payment.student_name)}</p><p>Reference: ${escapeHtml(payment.reference)}</p><p>Payment method: GCash</p><p>Payment date: ${new Date(payment.paid_at).toLocaleString('en-PH',{timeZone:'Asia/Manila'})}</p><h2>Simulated amount ₱${(Number(payment.amount_centavos)/100).toFixed(2)}</h2><h3>Related fines (paid in LibTrack)</h3><ul>${fines||'<li>Sample fee; no fine was associated.</li>'}</ul></main></body></html>`);
+    const replacementFees=(payment.related_lost_book_fees??[]).map(item=>'<li>Lost Book Replacement Fee — '+escapeHtml(item.title)+' — ₱'+(Number(item.amount_centavos)/100).toFixed(2)+'</li>').join('');
+    res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GCash payment receipt</title><body><main><p><strong>LIBTRACK · SIMULATED PAYMENT</strong></p><h1>GCash payment receipt</h1><p>This is a simulated payment record. Linked fines and replacement fees are recorded as paid in LibTrack for academic presentation only. No GCash transaction was verified and no money was transferred.</p><hr><p>Receipt: ${escapeHtml(payment.receipt_number)}</p><p>Student: ${escapeHtml(payment.student_name)}</p><p>Reference: ${escapeHtml(payment.reference)}</p><p>Payment method: GCash</p><p>Payment date: ${new Date(payment.paid_at).toLocaleString('en-PH',{timeZone:'Asia/Manila'})}</p><h2>Simulated amount ₱${(Number(payment.amount_centavos)/100).toFixed(2)}</h2><h3>Related fines (paid in LibTrack)</h3><ul>${fines||'<li>No fines were associated.</li>'}</ul><h3>Lost Book Replacement Fees (paid in LibTrack)</h3><ul>${replacementFees||'<li>No replacement fees were associated.</li>'}</ul></main></body></html>`);
   });
   api.get('/payments/demo/:id',async(req,res)=>res.json(await getDemoFinePayment(db,pathId(req),req.user)));
   api.post('/payments/demo/:id/simulate',borrower,async(req,res)=>{
@@ -224,7 +236,7 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     res.status(201).json(added);
   });
   api.put('/books/:id',librarian,async (req,res)=>{
-    const data=book.parse(req.body);
+    const data=bookUpdate.parse(req.body);
     const updated=await transaction(db,async client=>{
       const existing=await row(client,'SELECT total,available FROM books WHERE id=$1 AND NOT archived FOR UPDATE',[pathId(req)]);
       const active=existing.total-existing.available;
@@ -337,9 +349,30 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const {request_id}=z.object({request_id:id}).strict().parse(req.body);
     res.status(201).json(await issueBook(db,req.user.id,request_id));
   });
+  api.get('/lost-books',async(req,res)=>res.json(await listLostBookReports(db,req.user)));
+  api.post('/borrowing-transactions/:id/lost-report',borrower,async(req,res)=>{
+    const {explanation=''}=lostReportInput.parse(req.body??{});
+    res.status(201).json(await reportLostBook(db,req.user,pathId(req),explanation));
+  });
+  api.post('/lost-book-reports/:id/cancellation-request',borrower,async(req,res)=>{
+    emptyBody.parse(req.body??{});
+    res.json(await requestLostBookCancellation(db,req.user,pathId(req)));
+  });
+  api.post('/lost-book-reports/:id/recovery-request',borrower,async(req,res)=>{
+    emptyBody.parse(req.body??{});
+    res.json(await requestLostBookRecovery(db,req.user,pathId(req)));
+  });
+  api.patch('/lost-book-reports/:id/review',librarian,async(req,res)=>{
+    const input=lostReviewInput.parse(req.body);
+    res.json(await reviewLostBookReport(db,req.user,pathId(req),{
+      decision:input.decision,replacementFeeCentavos:input.replacement_fee_centavos,
+      notes:input.notes??'',bookRecovered:input.book_recovered??false
+    }));
+  });
   api.get('/returns/:id/preview',librarian,async(req,res)=>{
     const loan=await row(db,loanDetails+' WHERE l.id=$1',[pathId(req)]);
-    if(loan.returned_on)throw new HttpError(409,'This loan has already been returned.');
+    if(loan.returned_on||loan.status==='lost'||loan.status==='lost_pending_review')
+      throw new HttpError(409,'This loan cannot be returned while its lost-book report is unresolved.');
     res.json(loan);
   });
   api.get('/users/:id/loans',librarian,async(req,res)=>{
@@ -499,15 +532,17 @@ export function apiRoutes(db, reminders, { reminderSecret, fetcher, notification
     const own=req.user.role==='borrower';
     const params=own?[req.user.id]:[];
     const condition=own?' WHERE r.borrower_id=$1':'';
-    const totals=await row(db,`SELECT count(*) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL)::int AS active,
-      count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today})::int AS overdue,
+    const totals=await row(db,`SELECT count(*) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL AND l.lost_on IS NULL)::int AS active,
+      count(*) FILTER(WHERE l.returned_on IS NULL AND l.lost_on IS NULL AND l.due_on<${today})::int AS overdue,
       count(*) FILTER(WHERE r.status='pending')::int AS pending,
-      count(*) FILTER(WHERE l.returned_on IS NULL AND l.due_on<${today} AND l.daily_fine_centavos>0)::int AS overdue_with_fines,
-      coalesce(sum(greatest(${fineAmount}-l.fine_paid_centavos,0)) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL),0)::text AS active_fine_centavos,
+      count(*) FILTER(WHERE l.returned_on IS NULL AND l.lost_on IS NULL AND l.due_on<${today} AND l.daily_fine_centavos>0)::int AS overdue_with_fines,
+      coalesce(sum(greatest(${fineAmount}-l.fine_paid_centavos,0)) FILTER(WHERE l.id IS NOT NULL AND l.returned_on IS NULL AND l.lost_on IS NULL),0)::text AS active_fine_centavos,
       coalesce(sum(greatest(${fineAmount}-l.fine_paid_centavos,0)) FILTER(WHERE l.id IS NOT NULL),0)::text AS total_fine_centavos
       FROM borrowing_requests r LEFT JOIN borrowing_transactions l ON l.request_id=r.id`+condition,params);
+    const lostFees=await row(db,`SELECT coalesce(sum(amount_centavos),0)::text AS outstanding_replacement_fee_centavos
+      FROM lost_book_fees WHERE status='due'${own?' AND borrower_id=$1':''}`,params);
     const inventory=await row(db,'SELECT count(*)::int AS titles,coalesce(sum(available),0)::int AS available FROM books WHERE NOT archived');
-    res.json({...totals,...inventory});
+    res.json({...totals,...lostFees,...inventory});
   });
   return api;
 }
